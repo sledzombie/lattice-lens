@@ -1,0 +1,293 @@
+import { describe, expect, it } from 'vitest';
+import {
+  formatDetachReason,
+  getAuditStorageKey,
+  getBadgeColor,
+  getSessionStorageKey,
+  isAuditMessage,
+  isNetworkActivityMethod,
+  parseNetworkResponseEvent,
+  parseTargetAttachedEvent,
+  validateAuditableUrl,
+} from './cdp.js';
+import { scoreConnections } from './scoring.js';
+
+describe('storage keys and badge colors', () => {
+  it('formats per-tab storage keys', () => {
+    expect(getAuditStorageKey(12)).toBe('audit_12');
+    expect(getSessionStorageKey(12)).toBe('audit_session_12');
+  });
+
+  it('maps status colors to SPEC.md hex colors', () => {
+    expect(getBadgeColor('green')).toBe('#16a34a');
+    expect(getBadgeColor('yellow')).toBe('#d97706');
+    expect(getBadgeColor('red')).toBe('#dc2626');
+  });
+});
+
+describe('isAuditMessage', () => {
+  it('accepts valid START_AUDIT and STOP_AUDIT messages', () => {
+    expect(isAuditMessage({ type: 'START_AUDIT', tabId: 1 })).toBe(true);
+    expect(isAuditMessage({ type: 'STOP_AUDIT', tabId: 0 })).toBe(true);
+  });
+
+  it('rejects malformed or unknown messages', () => {
+    expect(isAuditMessage(null)).toBe(false);
+    expect(isAuditMessage('START_AUDIT')).toBe(false);
+    expect(isAuditMessage({ type: 'OTHER', tabId: 1 })).toBe(false);
+    expect(isAuditMessage({ type: 'START_AUDIT', tabId: -1 })).toBe(false);
+    expect(isAuditMessage({ type: 'START_AUDIT', tabId: 1.5 })).toBe(false);
+    expect(isAuditMessage({ type: 'START_AUDIT', tabId: '1' })).toBe(false);
+  });
+});
+
+describe('validateAuditableUrl', () => {
+  it('allows standard http and https URLs', () => {
+    expect(validateAuditableUrl('https://amazon.com/')).toBeNull();
+    expect(validateAuditableUrl('http://localhost:3000/app')).toBeNull();
+  });
+
+  it('rejects missing, invalid, non-http, and Chrome Web Store URLs', () => {
+    expect(validateAuditableUrl(undefined)).toContain('unavailable');
+    expect(validateAuditableUrl('not-a-url')).toContain('invalid');
+    expect(validateAuditableUrl('chrome://extensions')).toContain('chrome:');
+    expect(validateAuditableUrl('chrome-extension://abc/popup.html')).toContain(
+      'chrome-extension:',
+    );
+    expect(validateAuditableUrl('about:blank')).toContain('about:');
+    expect(
+      validateAuditableUrl('https://chromewebstore.google.com/detail/xyz'),
+    ).toContain('Chrome Web Store');
+    expect(
+      validateAuditableUrl('https://chrome.google.com/webstore/category/ext'),
+    ).toContain('Chrome Web Store');
+  });
+});
+
+describe('parseNetworkResponseEvent', () => {
+  it('maps a full CDP Network.responseReceived payload with securityDetails', () => {
+    const event = parseNetworkResponseEvent({
+      type: 'Document',
+      response: {
+        url: 'https://cloudflare.com/',
+        fromDiskCache: false,
+        fromMemoryCache: false,
+        securityDetails: {
+          protocol: 'TLS 1.3',
+          keyExchangeGroup: 'X25519MLKEM768',
+          cipher: 'AES_128_GCM',
+        },
+      },
+    });
+
+    expect(event).toEqual({
+      url: 'https://cloudflare.com/',
+      resourceType: 'Document',
+      fromCache: false,
+      protocol: 'TLS 1.3',
+      keyExchangeGroup: 'X25519MLKEM768',
+      cipher: 'AES_128_GCM',
+    });
+  });
+
+  it('combines disk, memory, prefetch, and service worker cache flags into fromCache', () => {
+    expect(
+      parseNetworkResponseEvent({
+        type: 'Script',
+        response: {
+          url: 'https://cdn.example.com/a.js',
+          fromDiskCache: true,
+        },
+      }),
+    ).toMatchObject({ fromCache: true });
+
+    expect(
+      parseNetworkResponseEvent({
+        type: 'Image',
+        response: {
+          url: 'https://cdn.example.com/a.png',
+          fromMemoryCache: true,
+        },
+      }),
+    ).toMatchObject({ fromCache: true });
+
+    expect(
+      parseNetworkResponseEvent({
+        type: 'Script',
+        response: {
+          url: 'https://cdn.example.com/prefetch.js',
+          fromPrefetchCache: true,
+        },
+      }),
+    ).toMatchObject({ fromCache: true });
+
+    expect(
+      parseNetworkResponseEvent({
+        type: 'Fetch',
+        response: {
+          url: 'https://cdn.example.com/sw-cached.json',
+          fromServiceWorker: true,
+        },
+      }),
+    ).toMatchObject({ fromCache: true });
+  });
+
+  it('maps child-session Document events to Subdocument while keeping other resource types intact', () => {
+    const iframeDoc = parseNetworkResponseEvent(
+      {
+        type: 'Document',
+        response: {
+          url: 'https://ads.tracker.example/frame.html',
+          securityDetails: {
+            protocol: 'TLS 1.2',
+            cipher: 'AES_128_GCM',
+          },
+        },
+      },
+      { isChildSession: true },
+    );
+    expect(iframeDoc?.resourceType).toBe('Subdocument');
+
+    const iframeFetch = parseNetworkResponseEvent(
+      {
+        type: 'Fetch',
+        response: {
+          url: 'https://ads.tracker.example/beacon',
+          securityDetails: {
+            protocol: 'TLS 1.3',
+            keyExchangeGroup: 'X25519',
+          },
+        },
+      },
+      { isChildSession: true },
+    );
+    expect(iframeFetch?.resourceType).toBe('Fetch');
+  });
+
+  it('defaults missing resourceType to Other and returns null for malformed payloads', () => {
+    expect(
+      parseNetworkResponseEvent({
+        response: {
+          url: 'https://example.com/ping',
+          securityDetails: { protocol: 'TLS 1.3' },
+        },
+      }),
+    ).toEqual({
+      url: 'https://example.com/ping',
+      resourceType: 'Other',
+      fromCache: false,
+      protocol: 'TLS 1.3',
+    });
+
+    expect(parseNetworkResponseEvent(null)).toBeNull();
+    expect(parseNetworkResponseEvent({})).toBeNull();
+    expect(parseNetworkResponseEvent({ response: {} })).toBeNull();
+  });
+
+  it('ignores uninspectable https responses missing securityDetails unless securityState is insecure', () => {
+    const secureMissingDetails = parseNetworkResponseEvent({
+      type: 'Fetch',
+      response: {
+        url: 'https://chatgpt.com/backend-api/conversation',
+        securityState: 'secure',
+      },
+    });
+    expect(secureMissingDetails?.fromCache).toBe(true);
+
+    const brokenTls = parseNetworkResponseEvent({
+      type: 'Document',
+      response: {
+        url: 'https://broken.example.com/',
+        securityState: 'insecure-broken',
+      },
+    });
+    expect(brokenTls?.fromCache).toBe(false);
+
+    const plaintextHttp = parseNetworkResponseEvent({
+      type: 'Fetch',
+      response: {
+        url: 'http://plain.example.com/api',
+        securityState: 'insecure',
+      },
+    });
+    expect(plaintextHttp?.fromCache).toBe(false);
+
+    // End-to-end check: a single https event without securityDetails does not
+    // overwrite real TLS 1.3 MLKEM responses on the same origin or zero the tab.
+    const docEvent = parseNetworkResponseEvent({
+      type: 'Document',
+      response: {
+        url: 'https://chatgpt.com/',
+        securityState: 'secure',
+        securityDetails: {
+          protocol: 'TLS 1.3',
+          keyExchangeGroup: 'X25519MLKEM768',
+          cipher: 'AES_128_GCM',
+        },
+      },
+    });
+    const events = [docEvent, secureMissingDetails].filter(
+      (e): e is NonNullable<typeof e> => e !== null,
+    );
+    const result = scoreConnections(events, {
+      tabId: 1,
+      pageUrl: 'https://chatgpt.com/',
+      auditedAt: 1700000000000,
+    });
+    expect(result.overallScore).toBe(100);
+    expect(result.statusColor).toBe('green');
+    expect(result.capApplied).toBeUndefined();
+  });
+});
+
+describe('parseTargetAttachedEvent', () => {
+  it('parses iframe and worker Target.attachedToTarget events', () => {
+    expect(
+      parseTargetAttachedEvent({
+        sessionId: 'SESSION-1',
+        targetInfo: { type: 'iframe', url: 'https://ads.example.com/' },
+        waitingForDebugger: true,
+      }),
+    ).toEqual({
+      sessionId: 'SESSION-1',
+      targetType: 'iframe',
+      waitingForDebugger: true,
+    });
+
+    expect(
+      parseTargetAttachedEvent({
+        sessionId: 'SESSION-2',
+        targetInfo: { type: 'worker' },
+        waitingForDebugger: false,
+      }),
+    ).toEqual({
+      sessionId: 'SESSION-2',
+      targetType: 'worker',
+      waitingForDebugger: false,
+    });
+  });
+
+  it('returns null when sessionId is missing', () => {
+    expect(parseTargetAttachedEvent(null)).toBeNull();
+    expect(parseTargetAttachedEvent({ targetInfo: { type: 'iframe' } })).toBeNull();
+  });
+});
+
+describe('isNetworkActivityMethod', () => {
+  it('matches request, response, and loading completion CDP events', () => {
+    expect(isNetworkActivityMethod('Network.requestWillBeSent')).toBe(true);
+    expect(isNetworkActivityMethod('Network.responseReceived')).toBe(true);
+    expect(isNetworkActivityMethod('Network.loadingFinished')).toBe(true);
+    expect(isNetworkActivityMethod('Network.loadingFailed')).toBe(true);
+    expect(isNetworkActivityMethod('Page.loadEventFired')).toBe(false);
+    expect(isNetworkActivityMethod('Target.attachedToTarget')).toBe(false);
+  });
+});
+
+describe('formatDetachReason', () => {
+  it('returns clear messages for known and unknown detach reasons', () => {
+    expect(formatDetachReason('canceled_by_user')).toContain('dismissed');
+    expect(formatDetachReason('replaced_with_devtools')).toContain('DevTools');
+    expect(formatDetachReason('other_reason')).toContain('other_reason');
+  });
+});

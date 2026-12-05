@@ -39,7 +39,7 @@ Lock these types before building the background worker or popup UI:
 
 ### Filtering & Deduplication
 - Ignore non-network URLs (`chrome://`, `chrome-extension://`, `data:`, `blob:`, `about:`).
-- Ignore events where `fromCache === true` and `protocol` is missing.
+- Ignore events where `fromCache === true` and `protocol` is missing, and ignore `https:`/`wss:` CDP events where Chrome omits `securityDetails` without flagging `securityState` as `insecure` or `insecure-broken`.
 - Deduplicate by `origin` (`hostname:port`; default `443` for `https:`/`wss:`, `80` for `http:`/`ws:`).
 - If multiple requests hit the same origin:
   - Increment `requestCount`.
@@ -73,8 +73,8 @@ Lock these types before building the background worker or popup UI:
 - On `START_AUDIT` message for `tabId`:
   1. Persist `status: 'auditing'` to `chrome.storage.session` under key `audit_${tabId}`.
   2. Attach `chrome.debugger.attach({ tabId }, '1.3')`.
-  3. Send `Network.enable` and `Page.reload({ ignoreCache: true })`.
-  4. Listen to `Network.responseReceived`, map to `RawConnectionEvent`, and accumulate per-tab events.
+  3. Send `Network.enable`, `Target.setAutoAttach` (flattened auto-attach for cross-origin `iframe` and `worker` child targets, enabling `Network` on each attached child session and recursing on nested iframes), and `Page.reload({ ignoreCache: true })`.
+  4. Listen to `Network.responseReceived` across main and child sessions (mapping child-session `Document` responses to `Subdocument`), map to `RawConnectionEvent`, and accumulate per-tab events in `chrome.storage.session`.
   5. Auto-finish and detach `chrome.debugger` after **3 seconds of network quiet** (or a **15-second hard timeout**), or immediately on `STOP_AUDIT`.
   6. Compute `AuditResult` via `src/core/scoring.ts`, save to `chrome.storage.session`, and update toolbar badge with the numeric `overallScore` (e.g., `100`, `65`, `0`) and background color:
      - `green`: `#16a34a`

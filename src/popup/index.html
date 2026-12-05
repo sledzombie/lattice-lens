@@ -7,7 +7,15 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <main id="app">PQC Tab Scorer</main>
+    <div class="popup">
+      <header class="header">
+        <div class="header-title-row">
+          <h1 class="title">PQC Tab Scorer</h1>
+          <span id="host-label" class="host-label"></span>
+        </div>
+      </header>
+      <main id="content" class="content" aria-live="polite"></main>
+    </div>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
