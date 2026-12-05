@@ -3,6 +3,7 @@ import {
   getAuditStorageKey,
   getSessionStorageKey,
 } from '../core/cdp.js';
+import { getChatStorageKey } from '../core/chat.js';
 import type { AuditResult, RawConnectionEvent } from '../core/types.js';
 
 export interface AuditSessionState {
@@ -207,11 +208,16 @@ export async function consumeAuditSession(
   });
 }
 
+export async function clearTabChatData(tabId: number): Promise<void> {
+  await chrome.storage.session.remove(getChatStorageKey(tabId));
+}
+
 export async function clearTabAuditData(tabId: number): Promise<void> {
   await enqueueTabOp(tabId, async () => {
     await chrome.storage.session.remove([
       getAuditStorageKey(tabId),
       getSessionStorageKey(tabId),
+      getChatStorageKey(tabId),
     ]);
   });
 }

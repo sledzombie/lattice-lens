@@ -4,9 +4,17 @@ import {
   isCloudConfigActive,
   loadCloudAiConfig,
   requestOriginPermission,
+  runCloudChatTurn,
   saveCloudAiConfig,
 } from '../background/ai.js';
 import { getAuditStorageKey } from '../core/cdp.js';
+import {
+  buildOriginQuestion,
+  buildStarterQuestions,
+  getChatStorageKey,
+  isTabChatState,
+} from '../core/chat.js';
+import type { ChatMessage, TabChatState } from '../core/chat.js';
 import {
   formatCryptoSummary,
   formatDisplayHost,
@@ -19,17 +27,19 @@ import {
 } from '../core/format.js';
 import {
   CLOUD_PRESETS,
-  formatOriginRoleLabel,
-  lookupOriginRole,
+  formatOriginAttributionLabel,
+  lookupOriginAttribution,
   normalizeBackendBaseUrl,
 } from '../core/risk.js';
 import type { AiApiFormat, CloudAiConfig } from '../core/risk.js';
 import type {
   AuditMessage,
   AuditResult,
-  OriginRole,
+  OriginAttribution,
   OriginScore,
 } from '../core/types.js';
+
+type CompleteTab = 'origins' | 'chat';
 
 const contentEl = document.getElementById('content');
 const hostLabelEl = document.getElementById('host-label');
@@ -41,6 +51,14 @@ let activeTabId: number | null = null;
 let activeTabUrl = '';
 let cloudConfig: CloudAiConfig | null = null;
 let settingsOpen = false;
+let currentAudit: AuditResult | null = null;
+let activeCompleteTab: CompleteTab = 'origins';
+let chatMessages: ChatMessage[] = [];
+let chatDraft = '';
+let focusChatInputOnRender = false;
+let chatPending = false;
+let chatError = '';
+let activeChatAbort: AbortController | null = null;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -55,6 +73,14 @@ function el<K extends keyof HTMLElementTagNameMap>(
     node.textContent = text;
   }
   return node;
+}
+
+function cancelPendingChat(): void {
+  if (activeChatAbort !== null) {
+    activeChatAbort.abort();
+    activeChatAbort = null;
+  }
+  chatPending = false;
 }
 
 function updateAiIndicator(): void {
@@ -89,6 +115,119 @@ async function sendAuditMessage(
         ? error.message
         : 'Could not communicate with the background service worker.';
     renderError(msg);
+  }
+}
+
+async function persistChatMessages(
+  tabId: number,
+  auditedAt: number,
+  messages: ChatMessage[],
+): Promise<void> {
+  const key = getChatStorageKey(tabId);
+  const state: TabChatState = { auditedAt, messages };
+  await chrome.storage.session.set({ [key]: state });
+}
+
+async function loadChatMessagesForAudit(result: AuditResult): Promise<void> {
+  const key = getChatStorageKey(result.tabId);
+  const stored = await chrome.storage.session.get(key);
+  const candidate = stored[key];
+
+  if (!currentAudit || currentAudit.auditedAt !== result.auditedAt) {
+    return;
+  }
+
+  if (isTabChatState(candidate) && candidate.auditedAt === result.auditedAt) {
+    chatMessages = [...candidate.messages];
+    if (activeCompleteTab === 'chat') {
+      drawCompleteView(currentAudit);
+    }
+  }
+}
+
+function prefillChatForOrigin(origin: OriginScore): void {
+  if (!currentAudit || !isCloudConfigActive(cloudConfig)) {
+    return;
+  }
+  chatDraft = buildOriginQuestion(origin);
+  activeCompleteTab = 'chat';
+  focusChatInputOnRender = true;
+  drawCompleteView(currentAudit);
+}
+
+async function submitChatQuestion(question: string): Promise<void> {
+  const trimmed = question.trim();
+  if (
+    !trimmed ||
+    chatPending ||
+    !currentAudit ||
+    !isCloudConfigActive(cloudConfig)
+  ) {
+    return;
+  }
+
+  const auditSnapshot = currentAudit;
+  const configSnapshot = cloudConfig;
+
+  cancelPendingChat();
+  chatError = '';
+  chatDraft = '';
+  chatMessages = [...chatMessages, { role: 'user', content: trimmed }];
+  chatPending = true;
+  activeCompleteTab = 'chat';
+  drawCompleteView(auditSnapshot);
+
+  await persistChatMessages(
+    auditSnapshot.tabId,
+    auditSnapshot.auditedAt,
+    chatMessages,
+  );
+
+  const controller = new AbortController();
+  activeChatAbort = controller;
+
+  try {
+    const reply = await runCloudChatTurn(
+      auditSnapshot,
+      chatMessages,
+      configSnapshot,
+      controller.signal,
+    );
+
+    if (
+      controller.signal.aborted ||
+      !currentAudit ||
+      currentAudit.auditedAt !== auditSnapshot.auditedAt
+    ) {
+      return;
+    }
+
+    chatMessages = [...chatMessages, { role: 'assistant', content: reply }];
+    chatPending = false;
+    await persistChatMessages(
+      auditSnapshot.tabId,
+      auditSnapshot.auditedAt,
+      chatMessages,
+    );
+    drawCompleteView(auditSnapshot);
+  } catch (error) {
+    if (
+      controller.signal.aborted ||
+      !currentAudit ||
+      currentAudit.auditedAt !== auditSnapshot.auditedAt
+    ) {
+      return;
+    }
+    chatPending = false;
+    chatError =
+      error instanceof Error && error.message.trim().length > 0
+        ? error.message.trim()
+        : 'Could not reach the configured model.';
+    drawCompleteView(auditSnapshot);
+  } finally {
+    if (activeChatAbort === controller) {
+      activeChatAbort = null;
+    }
   }
 }
 
@@ -138,7 +277,11 @@ function renderSettingsPanel(errorText?: string): void {
   const formatGroup = el('div', 'field-group');
   formatGroup.append(el('label', 'field-label', 'API Format'));
   const formatSelect = el('select', 'field-input');
-  const openAiOpt = el('option', undefined, 'OpenAI-compatible (/chat/completions)');
+  const openAiOpt = el(
+    'option',
+    undefined,
+    'OpenAI-compatible (/chat/completions)',
+  );
   openAiOpt.value = 'openai';
   const anthropicOpt = el('option', undefined, 'Anthropic (/messages)');
   anthropicOpt.value = 'anthropic';
@@ -190,7 +333,7 @@ function renderSettingsPanel(errorText?: string): void {
   const privacyNote = el(
     'p',
     'settings-note',
-    'Off = Static score. On = Dynamic score during audits (sends hostnames & TLS metadata only).',
+    'Off = Static score. On = Dynamic score + Ask AI tab (sends hostnames & TLS metadata only).',
   );
 
   const actions = el('div', 'settings-actions');
@@ -200,8 +343,12 @@ function renderSettingsPanel(errorText?: string): void {
     void (async () => {
       await clearCloudAiConfig();
       cloudConfig = null;
+      activeCompleteTab = 'origins';
       updateAiIndicator();
       setSettingsOpen(false);
+      if (currentAudit) {
+        drawCompleteView(currentAudit);
+      }
     })();
   });
 
@@ -247,8 +394,12 @@ function renderSettingsPanel(errorText?: string): void {
         };
         await saveCloudAiConfig(disabledConfig);
         cloudConfig = disabledConfig;
+        activeCompleteTab = 'origins';
         updateAiIndicator();
         setSettingsOpen(false);
+        if (currentAudit) {
+          drawCompleteView(currentAudit);
+        }
         return;
       }
 
@@ -290,6 +441,9 @@ function renderSettingsPanel(errorText?: string): void {
       }
 
       setSettingsOpen(false);
+      if (currentAudit) {
+        drawCompleteView(currentAudit);
+      }
     })();
   });
 
@@ -300,6 +454,11 @@ function renderIdle(): void {
   if (!contentEl) {
     return;
   }
+  cancelPendingChat();
+  currentAudit = null;
+  chatMessages = [];
+  chatError = '';
+  activeCompleteTab = 'origins';
   setHostLabel(activeTabUrl);
   contentEl.replaceChildren();
 
@@ -326,6 +485,11 @@ function renderAuditing(pageUrl: string): void {
   if (!contentEl) {
     return;
   }
+  cancelPendingChat();
+  currentAudit = null;
+  chatMessages = [];
+  chatError = '';
+  activeCompleteTab = 'origins';
   setHostLabel(pageUrl || activeTabUrl);
   contentEl.replaceChildren();
 
@@ -362,6 +526,11 @@ function renderError(errorMessage: string, pageUrl?: string): void {
   if (!contentEl) {
     return;
   }
+  cancelPendingChat();
+  currentAudit = null;
+  chatMessages = [];
+  chatError = '';
+  activeCompleteTab = 'origins';
   setHostLabel(pageUrl || activeTabUrl);
   contentEl.replaceChildren();
 
@@ -392,12 +561,30 @@ function renderError(errorMessage: string, pageUrl?: string): void {
 
 function buildOriginRow(
   origin: OriginScore,
-  role?: OriginRole,
+  attribution: OriginAttribution | undefined,
+  aiEnabled: boolean,
 ): HTMLLIElement {
-  const li = el('li', 'origin-row');
+  const li = el(
+    'li',
+    aiEnabled ? 'origin-row origin-row--interactive' : 'origin-row',
+  );
   const tierLabel = formatTierLabel(origin.tier);
   const crypto = formatCryptoSummary(origin);
   const displayOrigin = formatDisplayOrigin(origin.origin);
+
+  if (aiEnabled) {
+    li.tabIndex = 0;
+    li.title = `Click to ask AI about ${displayOrigin}`;
+    li.addEventListener('click', () => {
+      prefillChatForOrigin(origin);
+    });
+    li.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        prefillChatForOrigin(origin);
+      }
+    });
+  }
 
   const topRow = el('div', 'origin-top');
   const hostWrap = el('div', 'origin-host-wrap');
@@ -413,21 +600,30 @@ function buildOriginRow(
 
   hostWrap.append(dot, nameSpan);
 
+  const rightWrap = el('div', 'origin-right');
+  if (aiEnabled) {
+    rightWrap.append(el('span', 'origin-ask-cue', 'Ask ›'));
+  }
+
   const scoreBadge = el(
     'span',
     `origin-score origin-score--${origin.tier}`,
     String(origin.baseScore),
   );
   scoreBadge.title = `${tierLabel}: ${origin.baseScore} / 100`;
+  rightWrap.append(scoreBadge);
 
-  topRow.append(hostWrap, scoreBadge);
+  topRow.append(hostWrap, rightWrap);
 
   const metaRow = el('div', 'origin-meta');
   const cryptoWrap = el('div', 'origin-crypto');
-  if (role !== undefined && role !== 'other') {
-    cryptoWrap.append(
-      el('span', `role-tag role-tag--${role}`, formatOriginRoleLabel(role)),
-    );
+  if (attribution !== undefined) {
+    const label = formatOriginAttributionLabel(attribution);
+    if (label !== null) {
+      cryptoWrap.append(
+        el('span', `role-tag role-tag--${attribution.role}`, label),
+      );
+    }
   }
   cryptoWrap.append(el('span', 'crypto-proto', crypto.protocolText));
   if (crypto.kexText !== '—') {
@@ -451,7 +647,129 @@ function buildOriginRow(
   return li;
 }
 
-function renderComplete(result: AuditResult): void {
+function buildChatPanel(result: AuditResult): HTMLElement {
+  const panel = el('div', 'chat-panel');
+  const messagesBox = el('div', 'chat-messages');
+
+  if (chatMessages.length === 0 && !chatPending) {
+    const empty = el('div', 'chat-empty');
+    empty.append(
+      el(
+        'p',
+        'chat-empty-note',
+        'Ask a question below, or click any row in Origins to ask about that host:',
+      ),
+    );
+    const starters = el('div', 'chat-starters');
+    for (const q of buildStarterQuestions(result)) {
+      const btn = el('button', 'chat-starter-btn', q);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        void submitChatQuestion(q);
+      });
+      starters.append(btn);
+    }
+    empty.append(starters);
+    messagesBox.append(empty);
+  } else {
+    for (const msg of chatMessages) {
+      messagesBox.append(
+        el('div', `chat-bubble chat-bubble--${msg.role}`, msg.content),
+      );
+    }
+    if (chatPending) {
+      messagesBox.append(
+        el(
+          'div',
+          'chat-bubble chat-bubble--assistant chat-bubble--thinking',
+          'Thinking…',
+        ),
+      );
+    }
+  }
+
+  panel.append(messagesBox);
+
+  const form = el('form', 'chat-form');
+  const input = el('textarea', 'chat-input');
+  input.rows = 2;
+  input.placeholder = 'Ask why an origin affected the score…';
+  input.value = chatDraft;
+  input.disabled = chatPending;
+
+  const autoResize = (): void => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(110, Math.max(44, input.scrollHeight))}px`;
+  };
+
+  input.addEventListener('input', () => {
+    chatDraft = input.value;
+    autoResize();
+  });
+
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+
+  if (chatError) {
+    panel.append(el('p', 'chat-error', chatError));
+  }
+
+  const sendBtn = el('button', 'btn btn-primary btn-compact', 'Ask');
+  sendBtn.type = 'submit';
+  sendBtn.disabled = chatPending;
+
+  form.append(input, sendBtn);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const q = input.value.trim();
+    if (q) {
+      input.value = '';
+      chatDraft = '';
+      void submitChatQuestion(q);
+    }
+  });
+
+  panel.append(form);
+
+  const footer = el('div', 'chat-footer');
+  const modelName = isCloudConfigActive(cloudConfig)
+    ? cloudConfig.model
+    : 'Cloud AI';
+  footer.append(el('span', undefined, `Grounded in audit data · ${modelName}`));
+
+  if (chatMessages.length > 0 && !chatPending) {
+    const clearBtn = el('button', 'chat-clear-btn', 'Clear chat');
+    clearBtn.type = 'button';
+    clearBtn.addEventListener('click', () => {
+      chatMessages = [];
+      chatDraft = '';
+      chatError = '';
+      void chrome.storage.session.remove(getChatStorageKey(result.tabId));
+      drawCompleteView(result);
+    });
+    footer.append(clearBtn);
+  }
+
+  panel.append(footer);
+
+  requestAnimationFrame(() => {
+    messagesBox.scrollTop = messagesBox.scrollHeight;
+    autoResize();
+    if (focusChatInputOnRender && !input.disabled) {
+      focusChatInputOnRender = false;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  });
+
+  return panel;
+}
+
+function drawCompleteView(result: AuditResult): void {
   if (!contentEl) {
     return;
   }
@@ -459,6 +777,10 @@ function renderComplete(result: AuditResult): void {
   contentEl.replaceChildren();
 
   const isDynamic = result.scoreMode === 'dynamic';
+  const aiEnabled = isCloudConfigActive(cloudConfig);
+  if (!aiEnabled) {
+    activeCompleteTab = 'origins';
+  }
 
   const resultBar = el('div', 'result-bar');
   const scoreGroup = el('div', 'result-score-group');
@@ -478,7 +800,7 @@ function renderComplete(result: AuditResult): void {
     isDynamic ? 'Dynamic' : 'Static',
   );
   modeTag.title = isDynamic
-    ? 'Dynamic score adjusted for site sensitivity and origin roles'
+    ? 'Dynamic score adjusted for site sensitivity, owner, and origin purpose'
     : 'Deterministic cryptographic readiness score';
 
   scoreGroup.append(pill, modeTag);
@@ -522,6 +844,56 @@ function renderComplete(result: AuditResult): void {
 
   const sortedOrigins = sortOriginsForDisplay(result.origins);
   const summary = summarizeOrigins(sortedOrigins);
+
+  if (aiEnabled && sortedOrigins.length > 0) {
+    const tabBar = el('div', 'tab-bar');
+    tabBar.setAttribute('role', 'tablist');
+
+    const originsTabBtn = el(
+      'button',
+      activeCompleteTab === 'origins' ? 'tab-btn tab-btn--active' : 'tab-btn',
+      `Origins (${summary.total})`,
+    );
+    originsTabBtn.type = 'button';
+    originsTabBtn.setAttribute('role', 'tab');
+    originsTabBtn.setAttribute(
+      'aria-selected',
+      String(activeCompleteTab === 'origins'),
+    );
+    originsTabBtn.addEventListener('click', () => {
+      if (activeCompleteTab !== 'origins') {
+        activeCompleteTab = 'origins';
+        drawCompleteView(result);
+      }
+    });
+
+    const chatTabBtn = el(
+      'button',
+      activeCompleteTab === 'chat' ? 'tab-btn tab-btn--active' : 'tab-btn',
+      'Ask AI',
+    );
+    chatTabBtn.type = 'button';
+    chatTabBtn.setAttribute('role', 'tab');
+    chatTabBtn.setAttribute(
+      'aria-selected',
+      String(activeCompleteTab === 'chat'),
+    );
+    chatTabBtn.addEventListener('click', () => {
+      if (activeCompleteTab !== 'chat') {
+        activeCompleteTab = 'chat';
+        drawCompleteView(result);
+      }
+    });
+
+    tabBar.append(originsTabBtn, chatTabBtn);
+    contentEl.append(tabBar);
+  }
+
+  if (aiEnabled && activeCompleteTab === 'chat' && sortedOrigins.length > 0) {
+    contentEl.append(buildChatPanel(result));
+    return;
+  }
+
   const summaryText =
     summary.total === 0
       ? 'No network origins captured.'
@@ -540,15 +912,34 @@ function renderComplete(result: AuditResult): void {
   } else {
     const list = el('ul', 'origins-list');
     for (const origin of sortedOrigins) {
-      const role = result.originRoles
-        ? lookupOriginRole(result.originRoles, origin.origin)
+      const attribution = result.originMeta
+        ? lookupOriginAttribution(result.originMeta, origin.origin)
         : undefined;
-      list.append(buildOriginRow(origin, role));
+      list.append(buildOriginRow(origin, attribution, aiEnabled));
     }
     scrollBox.append(list);
   }
 
   contentEl.append(scrollBox);
+}
+
+function renderComplete(result: AuditResult): void {
+  const isNewAudit =
+    currentAudit === null || currentAudit.auditedAt !== result.auditedAt;
+
+  if (isNewAudit) {
+    cancelPendingChat();
+    currentAudit = result;
+    chatMessages = [];
+    chatDraft = '';
+    chatError = '';
+    activeCompleteTab = 'origins';
+    drawCompleteView(result);
+    void loadChatMessagesForAudit(result);
+  } else {
+    currentAudit = result;
+    drawCompleteView(result);
+  }
 }
 
 function renderAuditResult(result: AuditResult | null): void {

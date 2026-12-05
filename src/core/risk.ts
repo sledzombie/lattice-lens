@@ -4,9 +4,13 @@ import {
   summarizeOrigins,
 } from './format.js';
 import { normalizeOrigin, scoreToStatusColor } from './scoring.js';
-import type { AuditResult, OriginRole } from './types.js';
+import type {
+  AuditResult,
+  OriginAttribution,
+  OriginRole,
+} from './types.js';
 
-export const MAX_PROMPT_ORIGINS = 15;
+export const MAX_PROMPT_ORIGINS = 40;
 export const AI_CONFIG_STORAGE_KEY = 'pqc_ai_config';
 
 export type AiApiFormat = 'openai' | 'anthropic';
@@ -31,7 +35,7 @@ export interface CloudPreset {
 export interface ParsedDynamicScore {
   dynamicScore: number;
   summary: string;
-  originRoles: Record<string, OriginRole>;
+  originMeta: Record<string, OriginAttribution>;
 }
 
 export const CLOUD_PRESETS: readonly CloudPreset[] = [
@@ -71,13 +75,16 @@ export const CLOUD_PRESETS: readonly CloudPreset[] = [
 
 export const RISK_SYSTEM_PROMPT = [
   'You are a cryptography security analyst computing a single contextual 0-100 Post-Quantum (HNDL) score for a browser tab.',
-  'Given ONLY a site hostname, its static baseline PQC score (0-100), and observed network origins with TLS/QUIC metadata:',
-  '1. Start from the static baseline score and adjust it into dynamicScore (integer 0-100, higher is safer) based on Harvest-Now-Decrypt-Later data sensitivity and origin roles:',
-  '   - Lower the score if the site handles high-sensitivity long-lived data (banking, healthcare, email, auth, checkout) and primary/auth/API origins lack MLKEM or use TLS 1.2.',
-  '   - Raise the score modestly (never above 79 if the main document lacks MLKEM) if non-PQC origins are low-sensitivity public static CDNs/images while primary/API origins use MLKEM.',
-  '   - Keep the score at 0 if a primary/API origin is insecure/plaintext.',
-  '2. Classify each listed origin into one role: primary, auth_payment, api, tracker_ads, cdn_static, or other.',
-  '3. Write ONE concise sentence (max 180 chars) in summary explaining the dynamic score (include the site type, e.g. banking/e-commerce/news). Never contradict the provided TLS/KEX facts.',
+  'Given ONLY a site hostname, its static baseline PQC score (0-100), and observed network origins with TLS/QUIC metadata, resource types, and TLS certificate domains:',
+  '1. For EVERY listed origin (include all of them in the origins array using their exact host:port), infer BOTH:',
+  '   - owner: short corporate/service owner name (e.g. "Walmart", "Google", "Meta", "Amazon", "Stripe", "Cloudflare", or "Unknown" if truly unclear). Use hostname + cert domains as strong clues (e.g. wal.co -> Walmart, fbcdn.net -> Meta).',
+  '   - role: one of primary, auth_payment, api, telemetry (first-party beacons/analytics), tracker_ads (third-party ad/tracking networks, including advertising.* or ads.* subdomains even if prefixed with api.), cdn_static (public images/fonts/static assets), or other.',
+  '2. Adjust the static baseline into dynamicScore (integer 0-100, higher is safer) by weighting each crypto gap by owner + purpose + data sensitivity:',
+  '   - Steep penalty when high-sensitivity sites (banking, healthcare, email, auth, checkout) or auth_payment/primary/api origins lack MLKEM or use TLS 1.2.',
+  '   - Moderate penalty when first-party telemetry/beacons or third-party trackers use legacy TLS 1.2 (worth flagging, less severe than checkout/auth).',
+  '   - Light penalty (can raise slightly above baseline, never above 79 if main document lacks MLKEM) when gaps are only public cdn_static origins while primary/API origins use MLKEM.',
+  '   - Keep score at 0 if a primary/API origin is insecure/plaintext.',
+  '3. Write ONE concise sentence (max 190 chars) in summary naming the key owner/purpose gaps that drove the score. Never contradict the provided TLS/KEX facts.',
   'Return ONLY valid JSON matching the requested shape.',
 ].join('\n');
 
@@ -85,6 +92,7 @@ const VALID_ORIGIN_ROLES = new Set<OriginRole>([
   'primary',
   'auth_payment',
   'api',
+  'telemetry',
   'tracker_ads',
   'cdn_static',
   'other',
@@ -120,6 +128,18 @@ function clampString(value: unknown, maxLength: number): string | null {
     : trimmed;
 }
 
+function normalizeOwner(value: unknown): string {
+  const clamped = clampString(value, 24);
+  if (clamped === null) {
+    return 'Unknown';
+  }
+  const lower = clamped.toLowerCase();
+  if (lower === 'unknown' || lower === 'n/a' || lower === 'none') {
+    return 'Unknown';
+  }
+  return clamped;
+}
+
 export function formatOriginRoleLabel(role: OriginRole): string {
   switch (role) {
     case 'primary':
@@ -128,6 +148,8 @@ export function formatOriginRoleLabel(role: OriginRole): string {
       return 'Auth / Pay';
     case 'api':
       return 'API';
+    case 'telemetry':
+      return 'Telemetry';
     case 'tracker_ads':
       return 'Tracker / Ads';
     case 'cdn_static':
@@ -135,6 +157,30 @@ export function formatOriginRoleLabel(role: OriginRole): string {
     case 'other':
       return 'Other';
   }
+}
+
+/**
+ * Formats a compact badge label combining inferred owner and purpose,
+ * e.g. `"Walmart · Telemetry"`, `"Google · Tracker / Ads"`, or `"Static CDN"`.
+ */
+export function formatOriginAttributionLabel(
+  attribution: OriginAttribution,
+): string | null {
+  const hasOwner =
+    attribution.owner.trim().length > 0 &&
+    attribution.owner.trim().toLowerCase() !== 'unknown';
+  const hasRole = attribution.role !== 'other';
+
+  if (hasOwner && hasRole) {
+    return `${attribution.owner} · ${formatOriginRoleLabel(attribution.role)}`;
+  }
+  if (hasRole) {
+    return formatOriginRoleLabel(attribution.role);
+  }
+  if (hasOwner) {
+    return attribution.owner;
+  }
+  return null;
 }
 
 export type NormalizedBackendUrlResult =
@@ -194,7 +240,8 @@ export function buildEndpointUrl(
 
 /**
  * Builds a privacy-preserving, token-budgeted prompt for the configured cloud model.
- * Never includes full URL paths, query strings, or page contents—only hostnames and TLS metadata.
+ * Never includes full URL paths, query strings, or page contents—only hostnames,
+ * TLS/cert ownership metadata, and observed resource types.
  */
 export function buildDynamicScorePrompt(result: AuditResult): string {
   const host = formatDisplayHost(result.pageUrl);
@@ -217,16 +264,29 @@ export function buildDynamicScorePrompt(result: AuditResult): string {
     for (const origin of subset) {
       const proto = origin.protocol || 'none';
       const kex = origin.keyExchangeGroup || 'none';
-      lines.push(
-        `- ${origin.origin} | ${origin.tier} (${origin.baseScore}) | ${proto} | ${kex} | ${origin.weight}x | ${origin.requestCount} reqs`,
-      );
+      const parts = [
+        origin.origin,
+        `${origin.tier} (${origin.baseScore})`,
+        proto,
+        kex,
+      ];
+      if (origin.resourceTypes && origin.resourceTypes.length > 0) {
+        parts.push(`types:${origin.resourceTypes.join(',')}`);
+      }
+      if (origin.certDomains && origin.certDomains.length > 0) {
+        parts.push(`cert:${origin.certDomains.join(',')}`);
+      } else if (origin.certSubject) {
+        parts.push(`cert:${origin.certSubject}`);
+      }
+      parts.push(`${origin.weight}x`, `${origin.requestCount} reqs`);
+      lines.push(`- ${parts.join(' | ')}`);
     }
   } else {
     lines.push('No network origins were captured.');
   }
 
   lines.push(
-    'Respond with JSON only: {"dynamicScore":0-100,"summary":"...","originRoles":[{"origin":"...","role":"primary|auth_payment|api|tracker_ads|cdn_static|other"}]}',
+    'Respond with JSON only: {"dynamicScore":0-100,"summary":"...","origins":[{"origin":"...","owner":"...","role":"primary|auth_payment|api|telemetry|tracker_ads|cdn_static|other"}]}',
   );
 
   return lines.join('\n');
@@ -259,7 +319,7 @@ export function buildAnthropicPayload(
 ): Record<string, unknown> {
   return {
     model,
-    max_tokens: 512,
+    max_tokens: 1500,
     temperature: 0.1,
     system: RISK_SYSTEM_PROMPT,
     messages: [{ role: 'user', content: buildDynamicScorePrompt(result) }],
@@ -346,34 +406,76 @@ function stripJsonFences(raw: string): string {
   return trimmed;
 }
 
-function parseOriginRoles(rawRoles: unknown): Record<string, OriginRole> {
-  const roles: Record<string, OriginRole> = {};
+function normalizeOriginKey(raw: string): string | null {
+  const clamped = clampString(raw, 255);
+  if (clamped === null) {
+    return null;
+  }
+  const normalizedUrl = normalizeOrigin(clamped);
+  if (normalizedUrl !== null) {
+    return normalizedUrl.toLowerCase();
+  }
+  return clamped
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^wss?:\/\//, '')
+    .replace(/\/.*$/, '');
+}
 
-  if (Array.isArray(rawRoles)) {
-    for (const item of rawRoles) {
+function parseOriginMeta(
+  rawOrigins: unknown,
+  fallbackRoles: unknown,
+): Record<string, OriginAttribution> {
+  const meta: Record<string, OriginAttribution> = {};
+
+  const source = rawOrigins ?? fallbackRoles;
+  if (Array.isArray(source)) {
+    for (const item of source) {
       if (!isRecord(item)) {
         continue;
       }
-      const origin = clampString(item['origin'], 255);
+      const origin =
+        typeof item['origin'] === 'string'
+          ? normalizeOriginKey(item['origin'])
+          : null;
       const role = asOriginRole(item['role']);
       if (origin !== null && role !== null) {
-        roles[origin] = role;
+        meta[origin] = {
+          owner: normalizeOwner(item['owner']),
+          role,
+        };
       }
     }
-    return roles;
+    return meta;
   }
 
-  if (isRecord(rawRoles)) {
-    for (const [originKey, roleVal] of Object.entries(rawRoles)) {
-      const origin = clampString(originKey, 255);
-      const role = asOriginRole(roleVal);
-      if (origin !== null && role !== null) {
-        roles[origin] = role;
+  if (isRecord(source)) {
+    for (const [originKey, value] of Object.entries(source)) {
+      const origin = normalizeOriginKey(originKey);
+      if (origin === null) {
+        continue;
+      }
+      if (isRecord(value)) {
+        const role = asOriginRole(value['role']);
+        if (role !== null) {
+          meta[origin] = {
+            owner: normalizeOwner(value['owner']),
+            role,
+          };
+        }
+      } else {
+        const role = asOriginRole(value);
+        if (role !== null) {
+          meta[origin] = {
+            owner: 'Unknown',
+            role,
+          };
+        }
       }
     }
   }
 
-  return roles;
+  return meta;
 }
 
 /**
@@ -405,7 +507,10 @@ export function parseDynamicScore(raw: string): ParsedDynamicScore | null {
   return {
     dynamicScore: Math.round(Math.min(100, Math.max(0, rawScore))),
     summary,
-    originRoles: parseOriginRoles(parsed['originRoles']),
+    originMeta: parseOriginMeta(
+      parsed['origins'] ?? parsed['originMeta'],
+      parsed['originRoles'],
+    ),
   };
 }
 
@@ -448,7 +553,7 @@ export function applyDynamicScore(
     statusColor: scoreToStatusColor(finalScore),
     scoreMode: 'dynamic',
     scoreSummary: dynamic.summary,
-    originRoles: dynamic.originRoles,
+    originMeta: dynamic.originMeta,
   };
 }
 
@@ -467,19 +572,33 @@ export function isCloudAiConfig(value: unknown): value is CloudAiConfig {
 }
 
 /**
- * Looks up a classified origin role, matching both exact `hostname:port` and bare `hostname`
- * in case the model omitted `:443`.
+ * Looks up classified owner + role attribution, matching case-insensitively on
+ * both `hostname:port` and bare `hostname` (for :443).
  */
-export function lookupOriginRole(
-  originRoles: Readonly<Record<string, OriginRole>>,
+export function lookupOriginAttribution(
+  originMeta: Readonly<Record<string, OriginAttribution>>,
   origin: string,
-): OriginRole | undefined {
-  const direct = originRoles[origin];
+): OriginAttribution | undefined {
+  const lower = origin.toLowerCase();
+  const bare = lower.endsWith(':443') ? lower.slice(0, -4) : null;
+
+  const direct = originMeta[origin] ?? originMeta[lower];
   if (direct !== undefined) {
     return direct;
   }
-  if (origin.endsWith(':443')) {
-    return originRoles[origin.slice(0, -4)];
+  if (bare !== null && originMeta[bare] !== undefined) {
+    return originMeta[bare];
   }
+
+  for (const [key, value] of Object.entries(originMeta)) {
+    const normalizedKey = normalizeOriginKey(key);
+    if (
+      normalizedKey === lower ||
+      (bare !== null && normalizedKey === bare)
+    ) {
+      return value;
+    }
+  }
+
   return undefined;
 }

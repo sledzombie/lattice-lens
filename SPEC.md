@@ -15,6 +15,8 @@ Lock these types before building the background worker or popup UI:
   - `protocol?: string` (from `response.securityDetails.protocol`, e.g., `'TLS 1.3'`, `'TLS 1.2'`, `'QUIC'`)
   - `keyExchangeGroup?: string` (from `response.securityDetails.keyExchangeGroup`, e.g., `'X25519MLKEM768'`, `'X25519'`)
   - `cipher?: string` (from `response.securityDetails.cipher`)
+  - `certSubject?: string` (from `response.securityDetails.subjectName`)
+  - `certDomains?: string[]` (up to 3 unique root domains extracted from `response.securityDetails.sanList`)
 - `OriginScore`:
   - `origin: string` (`hostname:port`, e.g., `cloudflare.com:443` or `example.com:80`)
   - `tier: CryptoTier`
@@ -24,6 +26,9 @@ Lock these types before building the background worker or popup UI:
   - `keyExchangeGroup: string`
   - `cipher: string`
   - `requestCount: number`
+  - `resourceTypes?: string[]` (unique CDP resource types observed on this origin)
+  - `certSubject?: string`
+  - `certDomains?: string[]`
 - `AuditResult`:
   - `tabId: number`
   - `pageUrl: string`
@@ -35,9 +40,10 @@ Lock these types before building the background worker or popup UI:
   - `capApplied?: string` (human-readable reason if a weakest-link cap lowered the score)
   - `scoreMode?: 'static' | 'dynamic'` (defaults to `'static'`; `'dynamic'` when adjusted by a configured cloud model)
   - `scoreSummary?: string` (optional 1-sentence rationale in dynamic mode, or fallback note if cloud scoring failed)
-  - `originRoles?: Record<string, OriginRole>` (optional role classification per origin in dynamic mode)
+  - `originMeta?: Record<string, OriginAttribution>` (optional owner + purpose classification per origin in dynamic mode)
   - `origins: OriginScore[]`
-- `OriginRole`: `'primary' | 'auth_payment' | 'api' | 'tracker_ads' | 'cdn_static' | 'other'`
+- `OriginRole`: `'primary' | 'auth_payment' | 'api' | 'telemetry' | 'tracker_ads' | 'cdn_static' | 'other'`
+- `OriginAttribution`: `{ owner: string; role: OriginRole }`
 
 ## 3. Scoring Rules (`src/core/scoring.ts`)
 
@@ -92,7 +98,7 @@ Lock these types before building the background worker or popup UI:
 - States:
   - **Idle:** "Audit Tab" button + brief note that the tab will reload with cache bypassed.
   - **Auditing:** Spinner + "Auditing connections…" + "Stop" button.
-  - **Complete:** One single color-coded score pill (e.g., `PQC Ready · 96 / 100`, `Classical · 65 / 100`, `Legacy / Insecure · 30 / 100`, showing **Static** when AI is off or **Dynamic** when a cloud model is configured via the header **AI** drawer), optional `capApplied` warning banner, optional 1-sentence dynamic score rationale, "Re-Audit" button, and a scrollable list of `origins` sorted by **lowest `baseScore` first** (then highest `weight`), with a color-coded dot per row matching its tier and subtle inline origin role tags in dynamic mode.
+  - **Complete:** One single color-coded score pill (e.g., `PQC Ready · 96 / 100`, `Classical · 65 / 100`, `Legacy / Insecure · 30 / 100`, showing **Static** when AI is off or **Dynamic** when a cloud model is configured via the header **AI** drawer), optional `capApplied` warning banner, optional 1-sentence dynamic score rationale, "Re-Audit" button, and a scrollable list of `origins` sorted by **lowest `baseScore` first** (then highest `weight`), with a color-coded dot per row matching its tier and subtle inline `Owner · Role` tags in dynamic mode. When Cloud AI is enabled, a segmented **Origins | Ask AI** tab switcher lets the user ask follow-up questions grounded in the tab's audit data and scoring rules (persisted per audit under `chat_${tabId}` in `chrome.storage.session`).
   - **Error:** Clear error message (e.g., cannot audit `chrome://` pages) + "Retry" button.
 
 ## 6. Non-Goals (Out of Scope for v1)

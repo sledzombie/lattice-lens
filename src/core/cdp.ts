@@ -26,6 +26,87 @@ export const QUIET_TIMEOUT_MS = 3_000;
 export const HARD_TIMEOUT_MS = 15_000;
 export const WS_PROBE_TIMEOUT_MS = 2_000;
 export const MAX_WS_PROBES = 5;
+export const MAX_CERT_DOMAINS = 3;
+
+const TWO_PART_TLDS = new Set([
+  'co.uk',
+  'org.uk',
+  'gov.uk',
+  'ac.uk',
+  'com.au',
+  'net.au',
+  'org.au',
+  'co.jp',
+  'ne.jp',
+  'or.jp',
+  'com.br',
+  'co.in',
+  'co.nz',
+  'co.kr',
+  'com.cn',
+  'com.mx',
+  'com.sg',
+  'com.tw',
+  'com.hk',
+]);
+
+function extractRootDomain(rawName: string): string | null {
+  const cleaned = rawName
+    .trim()
+    .toLowerCase()
+    .replace(/^\*\./, '')
+    .replace(/\.$/, '');
+  if (!cleaned || cleaned.includes(' ') || !cleaned.includes('.')) {
+    return null;
+  }
+  // Ignore IPv4 literals
+  if (/^\d+(?:\.\d+){3}$/.test(cleaned)) {
+    return null;
+  }
+  const labels = cleaned.split('.').filter((l) => l.length > 0);
+  if (labels.length < 2) {
+    return null;
+  }
+  const lastTwo = labels.slice(-2).join('.');
+  if (labels.length >= 3 && TWO_PART_TLDS.has(lastTwo)) {
+    return labels.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+/**
+ * Extracts up to MAX_CERT_DOMAINS unique root domains from TLS certificate subjectName + sanList
+ * as compact ownership signals (e.g., `wal.co` + `walmart.com`).
+ */
+export function extractCertDomains(
+  subjectName: string | undefined,
+  sanList: unknown,
+): string[] {
+  const seen = new Set<string>();
+  const add = (candidate: string | undefined) => {
+    if (!candidate || seen.size >= MAX_CERT_DOMAINS) {
+      return;
+    }
+    const root = extractRootDomain(candidate);
+    if (root !== null) {
+      seen.add(root);
+    }
+  };
+
+  add(subjectName);
+  if (Array.isArray(sanList)) {
+    for (const entry of sanList) {
+      if (typeof entry === 'string') {
+        add(entry);
+      }
+      if (seen.size >= MAX_CERT_DOMAINS) {
+        break;
+      }
+    }
+  }
+
+  return Array.from(seen);
+}
 
 export const BADGE_COLORS: Readonly<Record<StatusColor, string>> = {
   green: '#16a34a',
@@ -157,12 +238,16 @@ export function parseNetworkResponseEvent(
   let protocol: string | undefined;
   let keyExchangeGroup: string | undefined;
   let cipher: string | undefined;
+  let certSubject: string | undefined;
+  let certDomains: string[] = [];
 
   const securityDetails = response['securityDetails'];
   if (isRecord(securityDetails)) {
     protocol = asNonEmptyString(securityDetails['protocol']);
     keyExchangeGroup = asNonEmptyString(securityDetails['keyExchangeGroup']);
     cipher = asNonEmptyString(securityDetails['cipher']);
+    certSubject = asNonEmptyString(securityDetails['subjectName']);
+    certDomains = extractCertDomains(certSubject, securityDetails['sanList']);
   }
 
   // Chrome CDP occasionally omits securityDetails on valid https:/wss: responses
@@ -202,6 +287,12 @@ export function parseNetworkResponseEvent(
   }
   if (cipher !== undefined) {
     event.cipher = cipher;
+  }
+  if (certSubject !== undefined) {
+    event.certSubject = certSubject;
+  }
+  if (certDomains.length > 0) {
+    event.certDomains = certDomains;
   }
 
   return event;

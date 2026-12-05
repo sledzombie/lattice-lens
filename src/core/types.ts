@@ -12,9 +12,15 @@ export type OriginRole =
   | 'primary'
   | 'auth_payment'
   | 'api'
+  | 'telemetry'
   | 'tracker_ads'
   | 'cdn_static'
   | 'other';
+
+export interface OriginAttribution {
+  owner: string;
+  role: OriginRole;
+}
 
 export interface RawConnectionEvent {
   url: string;
@@ -23,6 +29,8 @@ export interface RawConnectionEvent {
   protocol?: string;
   keyExchangeGroup?: string;
   cipher?: string;
+  certSubject?: string;
+  certDomains?: string[];
 }
 
 export interface OriginScore {
@@ -34,6 +42,9 @@ export interface OriginScore {
   keyExchangeGroup: string;
   cipher: string;
   requestCount: number;
+  resourceTypes?: string[];
+  certSubject?: string;
+  certDomains?: string[];
 }
 
 export interface AuditResult {
@@ -47,7 +58,7 @@ export interface AuditResult {
   capApplied?: string;
   scoreMode?: ScoreMode;
   scoreSummary?: string;
-  originRoles?: Record<string, OriginRole>;
+  originMeta?: Record<string, OriginAttribution>;
   origins: OriginScore[];
 }
 

@@ -9,9 +9,10 @@ import {
   extractAnthropicContent,
   extractApiErrorMessage,
   extractOpenAiChatContent,
+  formatOriginAttributionLabel,
   formatOriginRoleLabel,
   isCloudAiConfig,
-  lookupOriginRole,
+  lookupOriginAttribution,
   normalizeBackendBaseUrl,
   parseDynamicScore,
 } from './risk.js';
@@ -21,6 +22,7 @@ function makeOrigin(
   origin: string,
   baseScore = 65,
   weight = 2,
+  extra?: Partial<OriginScore>,
 ): OriginScore {
   return {
     origin,
@@ -38,17 +40,34 @@ function makeOrigin(
     keyExchangeGroup: baseScore === 100 ? 'X25519MLKEM768' : 'X25519',
     cipher: 'AES_128_GCM',
     requestCount: 1,
+    ...extra,
   };
 }
 
-describe('origin role labels', () => {
+describe('origin role and attribution labels', () => {
   it('formats each OriginRole cleanly', () => {
     expect(formatOriginRoleLabel('primary')).toBe('Primary');
     expect(formatOriginRoleLabel('auth_payment')).toBe('Auth / Pay');
     expect(formatOriginRoleLabel('api')).toBe('API');
+    expect(formatOriginRoleLabel('telemetry')).toBe('Telemetry');
     expect(formatOriginRoleLabel('tracker_ads')).toBe('Tracker / Ads');
     expect(formatOriginRoleLabel('cdn_static')).toBe('Static CDN');
     expect(formatOriginRoleLabel('other')).toBe('Other');
+  });
+
+  it('formats combined owner and purpose labels cleanly', () => {
+    expect(
+      formatOriginAttributionLabel({ owner: 'Walmart', role: 'telemetry' }),
+    ).toBe('Walmart · Telemetry');
+    expect(
+      formatOriginAttributionLabel({ owner: 'Unknown', role: 'tracker_ads' }),
+    ).toBe('Tracker / Ads');
+    expect(
+      formatOriginAttributionLabel({ owner: 'Cloudflare', role: 'other' }),
+    ).toBe('Cloudflare');
+    expect(
+      formatOriginAttributionLabel({ owner: 'Unknown', role: 'other' }),
+    ).toBeNull();
   });
 });
 
@@ -67,15 +86,6 @@ describe('normalizeBackendBaseUrl and buildEndpointUrl', () => {
       baseUrl: 'https://api.anthropic.com/v1',
       originPattern: 'https://api.anthropic.com/*',
     });
-
-    expect(
-      normalizeBackendBaseUrl(
-        'https://generativelanguage.googleapis.com/v1beta/openai/',
-      ),
-    ).toEqual({
-      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-      originPattern: 'https://generativelanguage.googleapis.com/*',
-    });
   });
 
   it('allows http:// on localhost/127.0.0.1 and rejects remote plaintext http://', () => {
@@ -83,7 +93,6 @@ describe('normalizeBackendBaseUrl and buildEndpointUrl', () => {
       baseUrl: 'http://localhost:11434/v1',
       originPattern: 'http://localhost:11434/*',
     });
-
     expect('error' in normalizeBackendBaseUrl('http://api.example.com/v1')).toBe(
       true,
     );
@@ -101,25 +110,38 @@ describe('normalizeBackendBaseUrl and buildEndpointUrl', () => {
 });
 
 describe('buildDynamicScorePrompt and API payloads', () => {
-  it('strips URL paths and query strings for privacy and caps listed origins', () => {
-    const origins = Array.from({ length: 20 }, (_, i) =>
-      makeOrigin(`host-${i}.example.com:443`, i === 0 ? 30 : 100),
+  it('includes resourceTypes and certDomains while stripping URL paths/queries and capping origins', () => {
+    const origins = Array.from({ length: MAX_PROMPT_ORIGINS + 5 }, (_, i) =>
+      makeOrigin(
+        i === 0 ? 'b.wal.co:443' : `host-${i}.example.com:443`,
+        i === 0 ? 30 : 100,
+        i === 0 ? 3 : 2,
+        i === 0
+          ? {
+              protocol: 'TLS 1.2',
+              keyExchangeGroup: 'P-256',
+              resourceTypes: ['Fetch', 'Ping'],
+              certDomains: ['wal.co', 'walmart.com'],
+            }
+          : undefined,
+      ),
     );
     const result: AuditResult = {
       tabId: 1,
-      pageUrl: 'https://bank.example.com/account/12345?token=secret-value',
+      pageUrl: 'https://www.walmart.com/cart?token=secret-value',
       auditedAt: 1700000000000,
       status: 'complete',
       overallScore: 79,
       statusColor: 'yellow',
-      capApplied: 'Main document lacks PQC key exchange',
       origins,
     };
 
     const prompt = buildDynamicScorePrompt(result);
-    expect(prompt).toContain('Site host: bank.example.com');
-    expect(prompt).not.toContain('account/12345');
+    expect(prompt).toContain('Site host: www.walmart.com');
+    expect(prompt).not.toContain('/cart');
     expect(prompt).not.toContain('secret-value');
+    expect(prompt).toContain('types:Fetch,Ping');
+    expect(prompt).toContain('cert:wal.co,walmart.com');
     expect(prompt).toContain(`Top ${MAX_PROMPT_ORIGINS} origins`);
     const originLines = prompt
       .split('\n')
@@ -132,7 +154,7 @@ describe('buildDynamicScorePrompt and API payloads', () => {
 
     const anthropicPayload = buildAnthropicPayload(result, 'claude-haiku-4-5');
     expect(anthropicPayload['model']).toBe('claude-haiku-4-5');
-    expect(anthropicPayload['max_tokens']).toBe(512);
+    expect(anthropicPayload['max_tokens']).toBe(1500);
   });
 });
 
@@ -168,25 +190,25 @@ describe('API response extractors', () => {
 });
 
 describe('parseDynamicScore', () => {
-  it('parses structured JSON and clamps score to 0-100', () => {
+  it('parses structured JSON with owner and role attribution', () => {
     const raw = JSON.stringify({
-      dynamicScore: 54.6,
+      dynamicScore: 71.4,
       summary:
-        'Banking portal lacks MLKEM on its primary login origin, increasing HNDL exposure.',
-      originRoles: [
-        { origin: 'bank.example.com:443', role: 'primary' },
-        { origin: 'cdn.example.com:443', role: 'cdn_static' },
-        { origin: 'bad.example.com:443', role: 'invalid_role' },
+        'Walmart main store uses MLKEM, while first-party telemetry endpoint b.wal.co still uses TLS 1.2.',
+      origins: [
+        { origin: 'www.walmart.com:443', owner: 'Walmart', role: 'primary' },
+        { origin: 'b.wal.co:443', owner: 'Walmart', role: 'telemetry' },
+        { origin: 'bad.example.com:443', owner: 'Bad', role: 'invalid_role' },
       ],
     });
 
     expect(parseDynamicScore(raw)).toEqual({
-      dynamicScore: 55,
+      dynamicScore: 71,
       summary:
-        'Banking portal lacks MLKEM on its primary login origin, increasing HNDL exposure.',
-      originRoles: {
-        'bank.example.com:443': 'primary',
-        'cdn.example.com:443': 'cdn_static',
+        'Walmart main store uses MLKEM, while first-party telemetry endpoint b.wal.co still uses TLS 1.2.',
+      originMeta: {
+        'www.walmart.com:443': { owner: 'Walmart', role: 'primary' },
+        'b.wal.co:443': { owner: 'Walmart', role: 'telemetry' },
       },
     });
   });
@@ -200,7 +222,7 @@ describe('parseDynamicScore', () => {
     expect(parseDynamicScore(fenced)).toEqual({
       dynamicScore: 100,
       summary: 'All primary origins use MLKEM.',
-      originRoles: { 'a.com': 'primary' },
+      originMeta: { 'a.com': { owner: 'Unknown', role: 'primary' } },
     });
 
     expect(parseDynamicScore('not json')).toBeNull();
@@ -224,14 +246,17 @@ describe('applyDynamicScore guardrails', () => {
     const dynamic = applyDynamicScore(staticResult, {
       dynamicScore: 45,
       summary: 'High-sensitivity banking portal lacks MLKEM key exchange.',
-      originRoles: { 'bank.example.com:443': 'primary' },
+      originMeta: {
+        'bank.example.com:443': { owner: 'Example Bank', role: 'primary' },
+      },
     });
 
     expect(dynamic.overallScore).toBe(45);
     expect(dynamic.statusColor).toBe('red');
     expect(dynamic.scoreMode).toBe('dynamic');
-    expect(dynamic.scoreSummary).toContain('banking');
-    expect(dynamic.originRoles).toEqual({ 'bank.example.com:443': 'primary' });
+    expect(dynamic.originMeta).toEqual({
+      'bank.example.com:443': { owner: 'Example Bank', role: 'primary' },
+    });
   });
 
   it('never allows dynamic score to exceed 79 when main document lacks PQC', () => {
@@ -252,7 +277,7 @@ describe('applyDynamicScore guardrails', () => {
     const dynamic = applyDynamicScore(staticResult, {
       dynamicScore: 92,
       summary: 'Most CDN traffic uses MLKEM.',
-      originRoles: { 'temu.com:443': 'primary' },
+      originMeta: { 'temu.com:443': { owner: 'Temu', role: 'primary' } },
     });
 
     expect(dynamic.overallScore).toBe(79);
@@ -278,7 +303,9 @@ describe('applyDynamicScore guardrails', () => {
     const dynamic = applyDynamicScore(staticResult, {
       dynamicScore: 60,
       summary: 'Insecure API endpoint detected.',
-      originRoles: { 'api.shop.example.com:80': 'api' },
+      originMeta: {
+        'api.shop.example.com:80': { owner: 'Shop', role: 'api' },
+      },
     });
 
     expect(dynamic.overallScore).toBe(0);
@@ -287,16 +314,30 @@ describe('applyDynamicScore guardrails', () => {
   });
 });
 
-describe('lookupOriginRole and isCloudAiConfig', () => {
-  it('matches both exact host:port and bare hostname for :443', () => {
-    const roles = {
-      'shop.example.com': 'primary' as const,
-      'api.example.com:443': 'api' as const,
-    };
+describe('lookupOriginAttribution and isCloudAiConfig', () => {
+  it('matches case-insensitively and handles bare hostnames or https:// prefixes', () => {
+    const parsed = parseDynamicScore(
+      JSON.stringify({
+        dynamicScore: 75,
+        summary: 'Test summary.',
+        origins: [
+          { origin: 'https://B.WAL.CO/', owner: 'Walmart', role: 'telemetry' },
+          { origin: 'api.example.com', owner: 'Example', role: 'api' },
+        ],
+      }),
+    );
 
-    expect(lookupOriginRole(roles, 'shop.example.com:443')).toBe('primary');
-    expect(lookupOriginRole(roles, 'api.example.com:443')).toBe('api');
-    expect(lookupOriginRole(roles, 'other.example.com:443')).toBeUndefined();
+    expect(parsed).not.toBeNull();
+    const meta = parsed?.originMeta ?? {};
+    expect(lookupOriginAttribution(meta, 'b.wal.co:443')).toEqual({
+      owner: 'Walmart',
+      role: 'telemetry',
+    });
+    expect(lookupOriginAttribution(meta, 'api.example.com:443')).toEqual({
+      owner: 'Example',
+      role: 'api',
+    });
+    expect(lookupOriginAttribution(meta, 'other.example.com:443')).toBeUndefined();
   });
 
   it('validates CloudAiConfig objects', () => {

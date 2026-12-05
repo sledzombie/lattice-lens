@@ -1,4 +1,9 @@
 import {
+  buildAnthropicChatTurnPayload,
+  buildOpenAiChatTurnPayload,
+} from '../core/chat.js';
+import type { ChatMessage } from '../core/chat.js';
+import {
   AI_CONFIG_STORAGE_KEY,
   applyDynamicScore,
   buildAnthropicPayload,
@@ -217,4 +222,68 @@ export async function maybeApplyDynamicScore(
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+export async function runCloudChatTurn(
+  result: AuditResult,
+  history: readonly ChatMessage[],
+  config: CloudAiConfig,
+  signal?: AbortSignal,
+): Promise<string> {
+  const normalized = normalizeBackendBaseUrl(config.baseUrl);
+  if ('error' in normalized) {
+    throw new Error(normalized.error);
+  }
+
+  const permitted = await hasOriginPermission(normalized.originPattern);
+  if (!permitted) {
+    throw new Error(
+      'Host permission not granted for this API endpoint. Open AI settings and click Save.',
+    );
+  }
+
+  const endpointUrl = buildEndpointUrl(normalized.baseUrl, config.apiFormat);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
+  let body: Record<string, unknown>;
+  if (config.apiFormat === 'anthropic') {
+    const apiKey = config.apiKey.trim();
+    if (!apiKey) {
+      throw new Error('Anthropic requires an API key.');
+    }
+    headers['x-api-key'] = apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+    headers['anthropic-dangerous-direct-browser-access'] = 'true';
+    body = buildAnthropicChatTurnPayload(result, history, config.model);
+  } else {
+    if (config.apiKey.trim().length > 0) {
+      headers['Authorization'] = `Bearer ${config.apiKey.trim()}`;
+    }
+    body = buildOpenAiChatTurnPayload(result, history, config.model);
+  }
+
+  const response = await fetch(endpointUrl, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  const data = await readJsonSafe(response);
+  if (!response.ok) {
+    throw new Error(extractApiErrorMessage(data, response.status));
+  }
+
+  const content =
+    config.apiFormat === 'anthropic'
+      ? extractAnthropicContent(data)
+      : extractOpenAiChatContent(data);
+
+  if (content === null || content.trim().length === 0) {
+    throw new Error('Model returned an empty reply.');
+  }
+
+  return content.trim();
 }

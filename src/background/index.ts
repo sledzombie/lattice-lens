@@ -20,6 +20,7 @@ import {
   appendAuditEvent,
   beginAuditFinalization,
   clearTabAuditData,
+  clearTabChatData,
   consumeAuditSession,
   initAuditSession,
   isAuditPageLoaded,
@@ -178,6 +179,7 @@ async function startAudit(tabId: number): Promise<void> {
   };
 
   await saveAuditResult(auditingState);
+  await clearTabChatData(tabId);
   await initAuditSession(tabId, pageUrl, startedAt);
   await clearBadge(tabId);
 

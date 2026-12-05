@@ -32,6 +32,7 @@ const CAP_MAIN_DOCUMENT_NO_PQC = 'Main document lacks PQC key exchange';
 
 interface OriginAccumulator {
   score: OriginScore;
+  resourceTypes: Set<string>;
   hasPrimaryOrApi: boolean;
 }
 
@@ -186,24 +187,49 @@ export function scoreConnections(
     }
 
     const existing = byOrigin.get(origin);
+    const displayResourceType = event.resourceType.trim() || 'Other';
     if (!existing) {
+      const resourceTypes = new Set<string>([displayResourceType]);
+      const score: OriginScore = {
+        origin,
+        tier: classification.tier,
+        baseScore: classification.baseScore,
+        weight,
+        protocol: classification.protocol,
+        keyExchangeGroup: classification.keyExchangeGroup,
+        cipher: classification.cipher,
+        requestCount: 1,
+        resourceTypes: [displayResourceType],
+      };
+      if (event.certSubject) {
+        score.certSubject = event.certSubject;
+      }
+      if (event.certDomains && event.certDomains.length > 0) {
+        score.certDomains = [...event.certDomains];
+      }
       byOrigin.set(origin, {
-        score: {
-          origin,
-          tier: classification.tier,
-          baseScore: classification.baseScore,
-          weight,
-          protocol: classification.protocol,
-          keyExchangeGroup: classification.keyExchangeGroup,
-          cipher: classification.cipher,
-          requestCount: 1,
-        },
+        score,
+        resourceTypes,
         hasPrimaryOrApi: isPrimaryOrApi,
       });
     } else {
       existing.score.requestCount += 1;
       existing.score.weight = Math.max(existing.score.weight, weight);
       existing.hasPrimaryOrApi = existing.hasPrimaryOrApi || isPrimaryOrApi;
+      if (!existing.resourceTypes.has(displayResourceType)) {
+        existing.resourceTypes.add(displayResourceType);
+        existing.score.resourceTypes = Array.from(existing.resourceTypes);
+      }
+      if (!existing.score.certSubject && event.certSubject) {
+        existing.score.certSubject = event.certSubject;
+      }
+      if (
+        (!existing.score.certDomains || existing.score.certDomains.length === 0) &&
+        event.certDomains &&
+        event.certDomains.length > 0
+      ) {
+        existing.score.certDomains = [...event.certDomains];
+      }
 
       if (classification.baseScore < existing.score.baseScore) {
         existing.score.tier = classification.tier;
@@ -211,6 +237,12 @@ export function scoreConnections(
         existing.score.protocol = classification.protocol;
         existing.score.keyExchangeGroup = classification.keyExchangeGroup;
         existing.score.cipher = classification.cipher;
+        if (event.certSubject) {
+          existing.score.certSubject = event.certSubject;
+        }
+        if (event.certDomains && event.certDomains.length > 0) {
+          existing.score.certDomains = [...event.certDomains];
+        }
       }
     }
   }

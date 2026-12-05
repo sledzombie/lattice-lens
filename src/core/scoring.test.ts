@@ -261,6 +261,7 @@ describe('scoreConnections', () => {
         keyExchangeGroup: 'P-256',
         cipher: 'AES_256_GCM',
         requestCount: 3,
+        resourceTypes: ['Image', 'Script', 'Document'],
       },
     ]);
     expect(result.overallScore).toBe(30);

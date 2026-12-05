@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyWebSocketResourceType,
+  extractCertDomains,
   findUnprobedWebSocketUrls,
   formatDetachReason,
   getAuditStorageKey,
@@ -68,29 +69,44 @@ describe('validateAuditableUrl', () => {
 });
 
 describe('parseNetworkResponseEvent', () => {
-  it('maps a full CDP Network.responseReceived payload with securityDetails', () => {
+  it('maps a full CDP Network.responseReceived payload with securityDetails and cert domains', () => {
     const event = parseNetworkResponseEvent({
       type: 'Document',
       response: {
-        url: 'https://cloudflare.com/',
+        url: 'https://b.wal.co/beacon',
         fromDiskCache: false,
         fromMemoryCache: false,
         securityDetails: {
-          protocol: 'TLS 1.3',
-          keyExchangeGroup: 'X25519MLKEM768',
+          protocol: 'TLS 1.2',
+          keyExchangeGroup: 'P-256',
           cipher: 'AES_128_GCM',
+          subjectName: '*.wal.co',
+          sanList: ['*.wal.co', '*.walmart.com', 'www.walmart.com', '1.2.3.4'],
         },
       },
     });
 
     expect(event).toEqual({
-      url: 'https://cloudflare.com/',
+      url: 'https://b.wal.co/beacon',
       resourceType: 'Document',
       fromCache: false,
-      protocol: 'TLS 1.3',
-      keyExchangeGroup: 'X25519MLKEM768',
+      protocol: 'TLS 1.2',
+      keyExchangeGroup: 'P-256',
       cipher: 'AES_128_GCM',
+      certSubject: '*.wal.co',
+      certDomains: ['wal.co', 'walmart.com'],
     });
+  });
+
+  it('extracts deduplicated root domains with two-part TLD support capped at 3', () => {
+    expect(
+      extractCertDomains('*.shop.co.uk', [
+        'api.shop.co.uk',
+        '*.cdn.example.com',
+        'static.other.org',
+        'fourth.ignored.net',
+      ]),
+    ).toEqual(['shop.co.uk', 'example.com', 'other.org']);
   });
 
   it('combines disk, memory, prefetch, and service worker cache flags into fromCache', () => {
