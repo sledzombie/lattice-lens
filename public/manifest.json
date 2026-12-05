@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "PQC Tab Scorer",
+  "version": "0.1.0",
+  "description": "Audit the active tab's TLS/QUIC connections and score post-quantum readiness.",
+  "permissions": ["debugger", "storage", "activeTab"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "PQC Tab Scorer",
+    "default_popup": "src/popup/index.html"
+  }
+}
