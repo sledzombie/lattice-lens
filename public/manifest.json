@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "PQC Tab Scorer",
+  "name": "Lattice Lens",
   "version": "0.1.0",
-  "description": "Audit the active tab's TLS/QUIC connections and score post-quantum readiness.",
+  "description": "Audit the active tab's TLS/QUIC and WebSocket connections for post-quantum (ML-KEM) readiness.",
   "permissions": ["debugger", "storage", "activeTab"],
   "optional_host_permissions": [
     "https://*/*",
@@ -14,7 +14,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "PQC Tab Scorer",
+    "default_title": "Lattice Lens",
     "default_popup": "src/popup/index.html"
   }
 }

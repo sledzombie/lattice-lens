@@ -1,4 +1,4 @@
-# SPEC.md — PQC Tab Scorer (Chrome MV3 Extension)
+# SPEC.md — Lattice Lens (Chrome MV3 Extension)
 
 ## 1. Overview
 An on-demand Chrome Manifest V3 extension that audits the active tab's TLS/QUIC connections via `chrome.debugger` (Chrome DevTools Protocol), scores the tab's post-quantum readiness, displays a color-coded numeric score on the toolbar badge, and shows a per-origin breakdown in the popup.

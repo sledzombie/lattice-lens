@@ -217,6 +217,8 @@ export function normalizeBackendBaseUrl(
   let pathname = parsed.pathname.replace(/\/+$/, '');
   if (pathname.endsWith('/chat/completions')) {
     pathname = pathname.slice(0, -'/chat/completions'.length);
+  } else if (pathname.endsWith('/responses')) {
+    pathname = pathname.slice(0, -'/responses'.length);
   } else if (pathname.endsWith('/messages')) {
     pathname = pathname.slice(0, -'/messages'.length);
   }
@@ -299,7 +301,6 @@ export function buildOpenAiChatPayload(
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     model,
-    temperature: 0.1,
     messages: [
       { role: 'system', content: RISK_SYSTEM_PROMPT },
       { role: 'user', content: buildDynamicScorePrompt(result) },

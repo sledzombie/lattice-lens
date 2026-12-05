@@ -1,6 +1,10 @@
 import {
   buildAnthropicChatTurnPayload,
   buildOpenAiChatTurnPayload,
+  buildOpenAiResponsesPayload,
+  buildOpenAiResponsesUrl,
+  extractOpenAiResponsesContent,
+  supportsOpenAiWebSearch,
 } from '../core/chat.js';
 import type { ChatMessage } from '../core/chat.js';
 import {
@@ -19,7 +23,7 @@ import {
 import type { CloudAiConfig } from '../core/risk.js';
 import type { AuditResult } from '../core/types.js';
 
-const AI_REQUEST_TIMEOUT_MS = 10_000;
+const AI_REQUEST_TIMEOUT_MS = 25_000;
 
 export function isCloudConfigActive(
   config: CloudAiConfig | null,
@@ -242,32 +246,93 @@ export async function runCloudChatTurn(
     );
   }
 
-  const endpointUrl = buildEndpointUrl(normalized.baseUrl, config.apiFormat);
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-
-  let body: Record<string, unknown>;
   if (config.apiFormat === 'anthropic') {
     const apiKey = config.apiKey.trim();
     if (!apiKey) {
       throw new Error('Anthropic requires an API key.');
     }
-    headers['x-api-key'] = apiKey;
-    headers['anthropic-version'] = '2023-06-01';
-    headers['anthropic-dangerous-direct-browser-access'] = 'true';
-    body = buildAnthropicChatTurnPayload(result, history, config.model);
-  } else {
-    if (config.apiKey.trim().length > 0) {
-      headers['Authorization'] = `Bearer ${config.apiKey.trim()}`;
+    const endpointUrl = buildEndpointUrl(normalized.baseUrl, 'anthropic');
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+    };
+
+    let response = await fetch(endpointUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        buildAnthropicChatTurnPayload(result, history, config.model, true),
+      ),
+      signal,
+    });
+
+    if (response.status === 400) {
+      const retry = await fetch(endpointUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(
+          buildAnthropicChatTurnPayload(result, history, config.model, false),
+        ),
+        signal,
+      });
+      if (retry.ok) {
+        response = retry;
+      }
     }
-    body = buildOpenAiChatTurnPayload(result, history, config.model);
+
+    const data = await readJsonSafe(response);
+    if (!response.ok) {
+      throw new Error(extractApiErrorMessage(data, response.status));
+    }
+
+    const content = extractAnthropicContent(data);
+    if (content === null || content.trim().length === 0) {
+      throw new Error('Model returned an empty reply.');
+    }
+    return content.trim();
   }
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (config.apiKey.trim().length > 0) {
+    headers['Authorization'] = `Bearer ${config.apiKey.trim()}`;
+  }
+
+  // On OpenAI, prefer the Responses API with the web_search tool so Ask AI
+  // can look up unfamiliar hostnames/services live, falling back to /chat/completions.
+  if (supportsOpenAiWebSearch(normalized.baseUrl)) {
+    const responsesUrl = buildOpenAiResponsesUrl(normalized.baseUrl);
+    const wsResponse = await fetch(responsesUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        buildOpenAiResponsesPayload(result, history, config.model),
+      ),
+      signal,
+    });
+
+    if (wsResponse.ok) {
+      const wsData = await readJsonSafe(wsResponse);
+      const wsContent = extractOpenAiResponsesContent(wsData);
+      if (wsContent !== null && wsContent.length > 0) {
+        return wsContent;
+      }
+    } else if (wsResponse.status !== 400 && wsResponse.status !== 404) {
+      const wsErrorData = await readJsonSafe(wsResponse);
+      throw new Error(extractApiErrorMessage(wsErrorData, wsResponse.status));
+    }
+  }
+
+  const endpointUrl = buildEndpointUrl(normalized.baseUrl, 'openai');
   const response = await fetch(endpointUrl, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify(
+      buildOpenAiChatTurnPayload(result, history, config.model),
+    ),
     signal,
   });
 
@@ -276,11 +341,7 @@ export async function runCloudChatTurn(
     throw new Error(extractApiErrorMessage(data, response.status));
   }
 
-  const content =
-    config.apiFormat === 'anthropic'
-      ? extractAnthropicContent(data)
-      : extractOpenAiChatContent(data);
-
+  const content = extractOpenAiChatContent(data);
   if (content === null || content.trim().length === 0) {
     throw new Error('Model returned an empty reply.');
   }

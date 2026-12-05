@@ -9,6 +9,7 @@ import {
 } from '../background/ai.js';
 import { getAuditStorageKey } from '../core/cdp.js';
 import {
+  SCORING_RULES_SECTIONS,
   buildOriginQuestion,
   buildStarterQuestions,
   getChatStorageKey,
@@ -43,6 +44,8 @@ type CompleteTab = 'origins' | 'chat';
 
 const contentEl = document.getElementById('content');
 const hostLabelEl = document.getElementById('host-label');
+const rulesBtnEl = document.getElementById('rules-btn');
+const rulesPanelEl = document.getElementById('rules-panel');
 const settingsBtnEl = document.getElementById('ai-settings-btn');
 const aiStatusDotEl = document.getElementById('ai-status-dot');
 const settingsPanelEl = document.getElementById('ai-settings-panel');
@@ -50,6 +53,7 @@ const settingsPanelEl = document.getElementById('ai-settings-panel');
 let activeTabId: number | null = null;
 let activeTabUrl = '';
 let cloudConfig: CloudAiConfig | null = null;
+let rulesOpen = false;
 let settingsOpen = false;
 let currentAudit: AuditResult | null = null;
 let activeCompleteTab: CompleteTab = 'origins';
@@ -231,8 +235,64 @@ async function submitChatQuestion(question: string): Promise<void> {
   }
 }
 
+function renderRulesPanel(): void {
+  if (!rulesPanelEl) {
+    return;
+  }
+  rulesPanelEl.replaceChildren();
+
+  const header = el('div', 'rules-header');
+  header.append(el('h2', 'rules-title', 'How Scoring Works'));
+  const closeBtn = el('button', 'btn btn-secondary btn-compact', 'Close');
+  closeBtn.type = 'button';
+  closeBtn.addEventListener('click', () => {
+    setRulesOpen(false);
+  });
+  header.append(closeBtn);
+
+  const body = el('div', 'rules-body');
+  for (const section of SCORING_RULES_SECTIONS) {
+    const block = el('div');
+    block.append(el('h3', 'rules-section-title', section.title));
+    const list = el('ul', 'rules-list');
+    for (const item of section.items) {
+      list.append(el('li', undefined, item));
+    }
+    block.append(list);
+    body.append(block);
+  }
+
+  const footnote = el(
+    'p',
+    'rules-footnote',
+    'These exact rules are also sent as system context to the AI backend.',
+  );
+
+  rulesPanelEl.append(header, body, footnote);
+}
+
+function setRulesOpen(open: boolean): void {
+  rulesOpen = open;
+  if (open && settingsOpen) {
+    setSettingsOpen(false);
+  }
+  if (rulesBtnEl) {
+    rulesBtnEl.setAttribute('aria-expanded', String(open));
+  }
+  if (!rulesPanelEl) {
+    return;
+  }
+  rulesPanelEl.hidden = !open;
+  if (open) {
+    renderRulesPanel();
+  }
+}
+
 function setSettingsOpen(open: boolean): void {
   settingsOpen = open;
+  if (open && rulesOpen) {
+    setRulesOpen(false);
+  }
   if (settingsBtnEl) {
     settingsBtnEl.setAttribute('aria-expanded', String(open));
   }
@@ -653,23 +713,33 @@ function buildChatPanel(result: AuditResult): HTMLElement {
 
   if (chatMessages.length === 0 && !chatPending) {
     const empty = el('div', 'chat-empty');
-    empty.append(
-      el(
-        'p',
-        'chat-empty-note',
-        'Ask a question below, or click any row in Origins to ask about that host:',
-      ),
-    );
-    const starters = el('div', 'chat-starters');
-    for (const q of buildStarterQuestions(result)) {
-      const btn = el('button', 'chat-starter-btn', q);
-      btn.type = 'button';
-      btn.addEventListener('click', () => {
-        void submitChatQuestion(q);
-      });
-      starters.append(btn);
+    if (chatDraft.trim().length > 0) {
+      empty.append(
+        el(
+          'p',
+          'chat-empty-note',
+          'Review or edit your question below and press Enter (or click Ask) to send.',
+        ),
+      );
+    } else {
+      empty.append(
+        el(
+          'p',
+          'chat-empty-note',
+          'Ask a question below, or click any row in Origins to ask about that host:',
+        ),
+      );
+      const starters = el('div', 'chat-starters');
+      for (const q of buildStarterQuestions(result)) {
+        const btn = el('button', 'chat-starter-btn', q);
+        btn.type = 'button';
+        btn.addEventListener('click', () => {
+          void submitChatQuestion(q);
+        });
+        starters.append(btn);
+      }
+      empty.append(starters);
     }
-    empty.append(starters);
     messagesBox.append(empty);
   } else {
     for (const msg of chatMessages) {
@@ -965,6 +1035,10 @@ function renderAuditResult(result: AuditResult | null): void {
 }
 
 async function init(): Promise<void> {
+  rulesBtnEl?.addEventListener('click', () => {
+    setRulesOpen(!rulesOpen);
+  });
+
   settingsBtnEl?.addEventListener('click', () => {
     setSettingsOpen(!settingsOpen);
   });

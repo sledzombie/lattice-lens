@@ -25,34 +25,75 @@ export const STARTER_QUESTIONS: readonly string[] = [
   'Which non-PQC origins actually matter most here?',
 ];
 
+export interface ScoringRuleSection {
+  title: string;
+  items: readonly string[];
+}
+
+export const SCORING_RULES_SECTIONS: readonly ScoringRuleSection[] = [
+  {
+    title: 'Per-Origin Tiers & Base Scores (worst-case connection per host:port wins)',
+    items: [
+      'PQC Ready (100): TLS 1.3 or QUIC with MLKEM in keyExchangeGroup (e.g., X25519MLKEM768, SecP384r1MLKEM1024).',
+      'Classical Modern (65): TLS 1.3 or QUIC without MLKEM (e.g., X25519, P-256).',
+      'Legacy (30): TLS 1.2.',
+      'Insecure (0): http://, ws://, TLS 1.0, TLS 1.1, or insecure TLS state.',
+    ],
+  },
+  {
+    title: 'Resource Weights (highest observed type per origin wins)',
+    items: [
+      '3x: Document, XHR, Fetch, WebSocket.',
+      '2x: Script, Subdocument (cross-origin iframe Document is mapped to Subdocument).',
+      '1x: Image, Stylesheet, Font, Media, Ping, Other.',
+    ],
+  },
+  {
+    title: 'Static Aggregation & Weakest-Link Caps',
+    items: [
+      'Weighted average = round(sum(baseScore * weight) / sum(weight)).',
+      'Cap 1: Any insecure (0) origin with Document, XHR, or Fetch caps overallScore at 0.',
+      'Cap 2: If the main Document origin is classical_modern (65), overallScore is capped at 79 (cannot be green).',
+      'Status colors: green (80–100), yellow (50–79), red (0–49).',
+    ],
+  },
+  {
+    title: 'Dynamic Scoring Mode (when Cloud AI is enabled)',
+    items: [
+      'Starts from the static baseline and adjusts 0–100 based on HNDL data sensitivity, inferred owner (hostname + TLS cert SAN domains), and origin purpose (Primary, Auth / Pay, API, Telemetry, Tracker / Ads, Static CDN, Other).',
+      'Hard guardrails: Dynamic mode never overrides the 0 insecure primary/API cap and never raises a non-PQC main document above 79.',
+      'Ad or telemetry subdomains prefixed with api. (e.g., api.*.advertising.*) should be evaluated by actual function rather than prefix alone.',
+    ],
+  },
+  {
+    title: 'Capture Scope & Filtering',
+    items: [
+      'Captures main frame, cross-origin iframes (OOPIFs), Web Workers, and WebSockets (ws:// directly; wss://-only origins via a lightweight pre-detach GET TLS probe).',
+      'Ignores non-network URLs (chrome://, data:, blob:, about:), cached responses without protocol metadata, and uninspectable https/wss responses where Chrome omits securityDetails without flagging insecure.',
+    ],
+  },
+];
+
+export function formatScoringRulesForPrompt(
+  sections: readonly ScoringRuleSection[] = SCORING_RULES_SECTIONS,
+): string {
+  return sections
+    .map((section, idx) => {
+      const bullets = section.items.map((item) => `   - ${item}`).join('\n');
+      return `${idx + 1}. ${section.title}:\n${bullets}`;
+    })
+    .join('\n');
+}
+
 export const CHAT_SYSTEM_PROMPT = [
-  'You are the built-in PQC Tab Scorer security assistant explaining a tab audit result concisely (2-4 sentences or short bullets, plain text—no heavy markdown tables).',
+  'You are the built-in Lattice Lens security assistant explaining a tab audit result concisely (2-4 sentences or short bullets, plain text—no heavy markdown tables).',
   'Ground every answer strictly in the audited data and the exact scoring/labeling rules below:',
   '',
-  '=== PQC TAB SCORER RULES ===',
-  '1. Per-Origin Tiers & Base Scores (worst-case connection per hostname:port wins):',
-  '   - pqc_ready (100): TLS 1.3 or QUIC with MLKEM in keyExchangeGroup (e.g. X25519MLKEM768, SecP384r1MLKEM1024).',
-  '   - classical_modern (65): TLS 1.3 or QUIC without MLKEM (e.g. X25519, P-256).',
-  '   - legacy (30): TLS 1.2.',
-  '   - insecure (0): http://, ws://, TLS 1.0, TLS 1.1, or insecure TLS state.',
-  '2. Resource Weights (highest observed type per origin wins):',
-  '   - 3x: Document, XHR, Fetch, WebSocket',
-  '   - 2x: Script, Subdocument (cross-origin iframe Document is mapped to Subdocument)',
-  '   - 1x: Image, Stylesheet, Font, Media, Ping, Other',
-  '3. Static Aggregation & Weakest-Link Caps:',
-  '   - Weighted average = round(sum(baseScore * weight) / sum(weight)).',
-  '   - Cap 1: Any insecure (0) origin with Document, XHR, or Fetch -> overallScore capped at 0.',
-  '   - Cap 2: If main Document origin is classical_modern (65) -> overallScore capped at 79 (cannot be green).',
-  '   - Status colors: green (80-100), yellow (50-79), red (0-49).',
-  '4. Dynamic Scoring Mode (when Cloud AI is enabled):',
-  '   - Starts from static baseline and adjusts 0-100 based on HNDL data sensitivity, inferred owner (using hostname + TLS cert SAN domains), and origin purpose (primary, auth_payment, api, telemetry, tracker_ads, cdn_static, other).',
-  '   - Hard guardrails: Dynamic mode never overrides the 0 insecure primary/API cap and never raises a non-PQC main document above 79.',
-  '   - Note: If an ad/telemetry subdomain starts with api. (e.g. api.*.advertising.*), calling out whether it is really advertising vs core API is helpful and honest.',
-  '5. Capture Scope:',
-  '   - Captures main frame, cross-origin iframes (OOPIFs), Web Workers, and WebSockets (ws:// directly; wss://-only origins via pre-detach GET TLS probe).',
-  '   - Ignores non-network URLs, cached responses lacking protocol metadata, and uninspectable https/wss responses where Chrome omits securityDetails without flagging insecure.',
+  '=== LATTICE LENS SCORING RULES ===',
+  formatScoringRulesForPrompt(),
   '',
   'Answer the user directly, explain exact weights/caps/labels when relevant, and be honest if an origin classification looks over- or under-penalized.',
+  'When web search is enabled, use it to look up unfamiliar hostnames or internal service names (e.g. unagi.amazon.com, b.wal.co) so you can give accurate real-world context.',
 ].join('\n');
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -180,7 +221,6 @@ export function buildOpenAiChatTurnPayload(
   const recent = trimHistory(history);
   return {
     model,
-    temperature: 0.2,
     messages: [
       {
         role: 'system',
@@ -191,7 +231,19 @@ export function buildOpenAiChatTurnPayload(
   };
 }
 
-export function buildAnthropicChatTurnPayload(
+export function supportsOpenAiWebSearch(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === 'api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
+export function buildOpenAiResponsesUrl(baseUrl: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}/responses`;
+}
+
+export function buildOpenAiResponsesPayload(
   result: AuditResult,
   history: readonly ChatMessage[],
   model: string,
@@ -199,9 +251,67 @@ export function buildAnthropicChatTurnPayload(
   const recent = trimHistory(history);
   return {
     model,
+    instructions: `${CHAT_SYSTEM_PROMPT}\n\n${buildAuditContextMessage(result)}`,
+    input: recent.map((m) => ({ role: m.role, content: m.content })),
+    tools: [{ type: 'web_search' }],
+  };
+}
+
+export function extractOpenAiResponsesContent(data: unknown): string | null {
+  if (!isRecord(data)) {
+    return null;
+  }
+  if (
+    typeof data['output_text'] === 'string' &&
+    data['output_text'].trim().length > 0
+  ) {
+    return data['output_text'].trim();
+  }
+  if (!Array.isArray(data['output'])) {
+    return null;
+  }
+
+  const parts: string[] = [];
+  for (const item of data['output']) {
+    if (!isRecord(item) || item['type'] !== 'message') {
+      continue;
+    }
+    const content = item['content'];
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    for (const block of content) {
+      if (
+        isRecord(block) &&
+        block['type'] === 'output_text' &&
+        typeof block['text'] === 'string'
+      ) {
+        parts.push(block['text']);
+      }
+    }
+  }
+
+  return parts.length > 0 ? parts.join('\n').trim() : null;
+}
+
+export function buildAnthropicChatTurnPayload(
+  result: AuditResult,
+  history: readonly ChatMessage[],
+  model: string,
+  enableWebSearch = false,
+): Record<string, unknown> {
+  const recent = trimHistory(history);
+  const payload: Record<string, unknown> = {
+    model,
     max_tokens: 512,
     temperature: 0.2,
     system: `${CHAT_SYSTEM_PROMPT}\n\n${buildAuditContextMessage(result)}`,
     messages: recent.map((m) => ({ role: m.role, content: m.content })),
   };
+  if (enableWebSearch) {
+    payload['tools'] = [
+      { type: 'web_search_20250305', name: 'web_search', max_uses: 3 },
+    ];
+  }
+  return payload;
 }

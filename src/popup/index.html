@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PQC Tab Scorer</title>
+    <title>Lattice Lens</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -11,21 +11,35 @@
       <header class="header">
         <div class="header-title-row">
           <div class="header-brand">
-            <h1 class="title">PQC Tab Scorer</h1>
+            <h1 class="title">Lattice Lens</h1>
             <span id="host-label" class="host-label"></span>
           </div>
-          <button
-            id="ai-settings-btn"
-            class="btn btn-secondary btn-compact ai-btn"
-            type="button"
-            aria-expanded="false"
-            aria-controls="ai-settings-panel"
-          >
-            <span id="ai-status-dot" class="ai-dot" aria-hidden="true"></span>
-            <span>AI</span>
-          </button>
+          <div class="header-actions">
+            <button
+              id="rules-btn"
+              class="btn btn-secondary btn-compact rules-btn"
+              type="button"
+              title="View scoring rules"
+              aria-label="Scoring rules"
+              aria-expanded="false"
+              aria-controls="rules-panel"
+            >
+              ?
+            </button>
+            <button
+              id="ai-settings-btn"
+              class="btn btn-secondary btn-compact ai-btn"
+              type="button"
+              aria-expanded="false"
+              aria-controls="ai-settings-panel"
+            >
+              <span id="ai-status-dot" class="ai-dot" aria-hidden="true"></span>
+              <span>AI</span>
+            </button>
+          </div>
         </div>
       </header>
+      <section id="rules-panel" class="rules-panel" hidden></section>
       <section id="ai-settings-panel" class="settings-panel" hidden></section>
       <main id="content" class="content" aria-live="polite"></main>
     </div>

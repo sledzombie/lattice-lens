@@ -150,6 +150,7 @@ describe('buildDynamicScorePrompt and API payloads', () => {
 
     const openAiPayload = buildOpenAiChatPayload(result, 'gemini-flash-latest');
     expect(openAiPayload['model']).toBe('gemini-flash-latest');
+    expect(openAiPayload['temperature']).toBeUndefined();
     expect(openAiPayload['response_format']).toEqual({ type: 'json_object' });
 
     const anthropicPayload = buildAnthropicPayload(result, 'claude-haiku-4-5');

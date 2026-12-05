@@ -2,13 +2,19 @@ import { describe, expect, it } from 'vitest';
 import {
   CHAT_SYSTEM_PROMPT,
   MAX_CHAT_HISTORY_MESSAGES,
+  SCORING_RULES_SECTIONS,
   buildAnthropicChatTurnPayload,
   buildAuditContextMessage,
   buildOpenAiChatTurnPayload,
+  buildOpenAiResponsesPayload,
+  buildOpenAiResponsesUrl,
   buildOriginQuestion,
   buildStarterQuestions,
+  extractOpenAiResponsesContent,
+  formatScoringRulesForPrompt,
   getChatStorageKey,
   isTabChatState,
+  supportsOpenAiWebSearch,
 } from './chat.js';
 import type { ChatMessage } from './chat.js';
 import type { AuditResult } from './types.js';
@@ -114,8 +120,10 @@ describe('chat helpers', () => {
     expect(context).toContain('types:Fetch');
     expect(context).toContain('cert:amazon.dev');
     expect(context).toContain('label:Amazon · API');
+    expect(SCORING_RULES_SECTIONS.length).toBeGreaterThanOrEqual(4);
+    expect(CHAT_SYSTEM_PROMPT).toContain(formatScoringRulesForPrompt());
     expect(CHAT_SYSTEM_PROMPT).toContain('Weakest-Link Caps');
-    expect(CHAT_SYSTEM_PROMPT).toContain('pqc_ready (100)');
+    expect(CHAT_SYSTEM_PROMPT).toContain('PQC Ready (100)');
   });
 
   it('builds OpenAI and Anthropic payloads with full rubric context and capped history', () => {
@@ -129,13 +137,16 @@ describe('chat helpers', () => {
       history,
       'gemini-flash-latest',
     );
+    expect(openAi['temperature']).toBeUndefined();
     const openAiMessages = openAi['messages'] as Array<{
       role: string;
       content: string;
     }>;
     expect(openAiMessages).toHaveLength(1 + MAX_CHAT_HISTORY_MESSAGES);
     expect(openAiMessages[0]?.role).toBe('system');
-    expect(openAiMessages[0]?.content).toContain('=== PQC TAB SCORER RULES ===');
+    expect(openAiMessages[0]?.content).toContain(
+      '=== LATTICE LENS SCORING RULES ===',
+    );
     expect(openAiMessages[0]?.content).toContain('=== CURRENT TAB AUDIT SNAPSHOT ===');
     expect(openAiMessages[1]?.content).toBe('msg-4');
 
@@ -143,13 +154,54 @@ describe('chat helpers', () => {
       SAMPLE_RESULT,
       history,
       'claude-haiku-4-5',
+      true,
     );
-    expect(anthropic['system']).toContain('=== PQC TAB SCORER RULES ===');
+    expect(anthropic['system']).toContain('=== LATTICE LENS SCORING RULES ===');
+    expect(anthropic['tools']).toBeDefined();
     const anthropicMessages = anthropic['messages'] as Array<{
       role: string;
       content: string;
     }>;
     expect(anthropicMessages).toHaveLength(MAX_CHAT_HISTORY_MESSAGES);
     expect(anthropicMessages[0]?.content).toBe('msg-4');
+  });
+
+  it('builds OpenAI Responses API payload with web_search tool and extracts output text', () => {
+    expect(supportsOpenAiWebSearch('https://api.openai.com/v1')).toBe(true);
+    expect(supportsOpenAiWebSearch('https://openrouter.ai/api/v1')).toBe(false);
+    expect(buildOpenAiResponsesUrl('https://api.openai.com/v1/')).toBe(
+      'https://api.openai.com/v1/responses',
+    );
+
+    const payload = buildOpenAiResponsesPayload(
+      SAMPLE_RESULT,
+      [{ role: 'user', content: 'What is unagi.amazon.com?' }],
+      'gpt-6.2-astra',
+    );
+    expect(payload['model']).toBe('gpt-6.2-astra');
+    expect(payload['tools']).toEqual([{ type: 'web_search' }]);
+    expect(payload['instructions']).toContain(
+      '=== LATTICE LENS SCORING RULES ===',
+    );
+
+    expect(
+      extractOpenAiResponsesContent({
+        output: [
+          { type: 'web_search_call', status: 'completed' },
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [
+              {
+                type: 'output_text',
+                text: 'unagi.amazon.com is an Amazon telemetry/metrics endpoint.',
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe('unagi.amazon.com is an Amazon telemetry/metrics endpoint.');
+
+    expect(extractOpenAiResponsesContent({})).toBeNull();
   });
 });

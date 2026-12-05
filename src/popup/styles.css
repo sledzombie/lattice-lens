@@ -76,6 +76,18 @@ body {
   white-space: nowrap;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rules-btn {
+  min-width: 28px;
+  padding: 5px 8px;
+}
+
 .ai-btn {
   flex-shrink: 0;
   gap: 5px;
@@ -90,6 +102,61 @@ body {
 
 .ai-dot--active {
   background: var(--green);
+}
+
+/* Collapsible Scoring Rules Drawer */
+.rules-panel {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: #f8fafc;
+}
+
+.rules-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.rules-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.rules-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rules-section-title {
+  margin: 0 0 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.rules-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: #334155;
+  line-height: 1.4;
+}
+
+.rules-footnote {
+  margin: 8px 0 0;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--muted);
 }
 
 /* Collapsible AI Settings Drawer */
