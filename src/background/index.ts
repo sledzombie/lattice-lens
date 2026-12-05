@@ -1,24 +1,30 @@
 import {
   HARD_TIMEOUT_MS,
   QUIET_TIMEOUT_MS,
+  WS_PROBE_TIMEOUT_MS,
+  applyWebSocketResourceType,
   formatDetachReason,
   getBadgeColor,
   isAuditMessage,
   isNetworkActivityMethod,
   parseNetworkResponseEvent,
   parseTargetAttachedEvent,
+  parseWebSocketCreatedEvent,
   validateAuditableUrl,
 } from '../core/cdp.js';
 import type { TargetAttachedInfo } from '../core/cdp.js';
 import { scoreConnections } from '../core/scoring.js';
 import type { AuditResult, RawConnectionEvent } from '../core/types.js';
+import { maybeApplyDynamicScore } from './ai.js';
 import {
   appendAuditEvent,
+  beginAuditFinalization,
   clearTabAuditData,
   consumeAuditSession,
   initAuditSession,
   isAuditPageLoaded,
   markAuditPageLoaded,
+  recordWebSocketProbe,
   saveAuditResult,
 } from './storage.js';
 
@@ -208,8 +214,52 @@ async function startAudit(tabId: number): Promise<void> {
   }
 }
 
+async function probeWebSocketOrigins(
+  tabId: number,
+  probeUrls: readonly string[],
+): Promise<void> {
+  if (probeUrls.length === 0) {
+    return;
+  }
+
+  const expression = `Promise.allSettled(${JSON.stringify(probeUrls)}.map((u) => {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ${WS_PROBE_TIMEOUT_MS});
+    return fetch(u, { method: 'GET', mode: 'no-cors', cache: 'no-store', signal: c.signal })
+      .finally(() => clearTimeout(t));
+  }))`;
+
+  try {
+    await Promise.race([
+      chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        expression,
+        awaitPromise: true,
+        silent: true,
+      }),
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, WS_PROBE_TIMEOUT_MS + 250);
+      }),
+    ]);
+    // Brief settle window so CDP Network.responseReceived events enqueue before detach.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 150);
+    });
+  } catch {
+    // Best-effort probe; ignore if page/CSP/debugger rejects evaluation.
+  }
+}
+
 async function finishAudit(tabId: number): Promise<void> {
   clearTabTimers(tabId);
+  const probeUrls = await beginAuditFinalization(tabId);
+  if (probeUrls === null) {
+    return;
+  }
+
+  if (probeUrls.length > 0) {
+    await probeWebSocketOrigins(tabId, probeUrls);
+  }
+
   const session = await consumeAuditSession(tabId);
   if (session === null) {
     return;
@@ -227,14 +277,22 @@ async function finishAudit(tabId: number): Promise<void> {
     // Tab may have closed right as audit finished; fall back to session.pageUrl.
   }
 
-  const result = scoreConnections(session.events, {
+  const taggedEvents = applyWebSocketResourceType(
+    session.events,
+    session.wsProbes,
+    probeUrls,
+  );
+
+  const staticResult = scoreConnections(taggedEvents, {
     tabId,
     pageUrl,
     auditedAt: Date.now(),
   });
 
-  await saveAuditResult(result);
-  await updateBadge(result);
+  const finalResult = await maybeApplyDynamicScore(staticResult);
+
+  await saveAuditResult(finalResult);
+  await updateBadge(finalResult);
 }
 
 async function handleChildTargetAttached(
@@ -291,9 +349,42 @@ async function handleNetworkResponse(
   tabId: number,
   event: RawConnectionEvent,
 ): Promise<void> {
-  const { appended, pageLoaded } = await appendAuditEvent(tabId, event);
-  if (appended && pageLoaded) {
+  const { appended, pageLoaded, finalizing } = await appendAuditEvent(
+    tabId,
+    event,
+  );
+  if (appended && pageLoaded && !finalizing) {
     resetQuietTimer(tabId);
+  }
+}
+
+async function handleWebSocketCreated(
+  tabId: number,
+  params: unknown,
+): Promise<void> {
+  const ws = parseWebSocketCreatedEvent(params);
+  if (ws === null) {
+    return;
+  }
+
+  if (!ws.isSecure) {
+    await handleNetworkResponse(tabId, {
+      url: ws.sanitizedUrl,
+      resourceType: 'WebSocket',
+      fromCache: false,
+    });
+    return;
+  }
+
+  if (ws.probeUrl !== null) {
+    const { recorded, pageLoaded, finalizing } = await recordWebSocketProbe(
+      tabId,
+      ws.origin,
+      ws.probeUrl,
+    );
+    if (recorded && pageLoaded && !finalizing) {
+      resetQuietTimer(tabId);
+    }
   }
 }
 
@@ -327,6 +418,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
   if (method === 'Page.loadEventFired' && source.sessionId === undefined) {
     void handlePageLoaded(tabId);
+    return;
+  }
+
+  if (method === 'Network.webSocketCreated') {
+    void handleWebSocketCreated(tabId, params);
     return;
   }
 

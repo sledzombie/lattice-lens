@@ -33,7 +33,11 @@ Lock these types before building the background worker or popup UI:
   - `overallScore: number` (0–100, rounded integer)
   - `statusColor: StatusColor`
   - `capApplied?: string` (human-readable reason if a weakest-link cap lowered the score)
+  - `scoreMode?: 'static' | 'dynamic'` (defaults to `'static'`; `'dynamic'` when adjusted by a configured cloud model)
+  - `scoreSummary?: string` (optional 1-sentence rationale in dynamic mode, or fallback note if cloud scoring failed)
+  - `originRoles?: Record<string, OriginRole>` (optional role classification per origin in dynamic mode)
   - `origins: OriginScore[]`
+- `OriginRole`: `'primary' | 'auth_payment' | 'api' | 'tracker_ads' | 'cdn_static' | 'other'`
 
 ## 3. Scoring Rules (`src/core/scoring.ts`)
 
@@ -74,7 +78,7 @@ Lock these types before building the background worker or popup UI:
   1. Persist `status: 'auditing'` to `chrome.storage.session` under key `audit_${tabId}`.
   2. Attach `chrome.debugger.attach({ tabId }, '1.3')`.
   3. Send `Network.enable`, `Target.setAutoAttach` (flattened auto-attach for cross-origin `iframe` and `worker` child targets, enabling `Network` on each attached child session and recursing on nested iframes), and `Page.reload({ ignoreCache: true })`.
-  4. Listen to `Network.responseReceived` across main and child sessions (mapping child-session `Document` responses to `Subdocument`), map to `RawConnectionEvent`, and accumulate per-tab events in `chrome.storage.session`.
+  4. Listen to `Network.responseReceived` across main and child sessions (mapping child-session `Document` responses to `Subdocument`) and `Network.webSocketCreated` (recording `ws://` directly as insecure `WebSocket` and running a lightweight pre-detach `GET` TLS probe inside the tab for `wss://`-only origins lacking prior HTTPS `securityDetails`), map to `RawConnectionEvent`, and accumulate per-tab events in `chrome.storage.session`.
   5. Auto-finish and detach `chrome.debugger` after **3 seconds of network quiet** (or a **15-second hard timeout**), or immediately on `STOP_AUDIT`.
   6. Compute `AuditResult` via `src/core/scoring.ts`, save to `chrome.storage.session`, and update toolbar badge with the numeric `overallScore` (e.g., `100`, `65`, `0`) and background color:
      - `green`: `#16a34a`
@@ -88,7 +92,7 @@ Lock these types before building the background worker or popup UI:
 - States:
   - **Idle:** "Audit Tab" button + brief note that the tab will reload with cache bypassed.
   - **Auditing:** Spinner + "Auditing connections…" + "Stop" button.
-  - **Complete:** Colored status pill (e.g., `PQC Ready · 96 / 100`, `Classical · 65 / 100`, `Legacy / Insecure · 30 / 100`), optional `capApplied` warning banner, "Re-Audit" button, and a scrollable table of `origins` sorted by **lowest `baseScore` first** (then highest `weight`), with a color-coded dot per row matching its tier.
+  - **Complete:** One single color-coded score pill (e.g., `PQC Ready · 96 / 100`, `Classical · 65 / 100`, `Legacy / Insecure · 30 / 100`, showing **Static** when AI is off or **Dynamic** when a cloud model is configured via the header **AI** drawer), optional `capApplied` warning banner, optional 1-sentence dynamic score rationale, "Re-Audit" button, and a scrollable list of `origins` sorted by **lowest `baseScore` first** (then highest `weight`), with a color-coded dot per row matching its tier and subtle inline origin role tags in dynamic mode.
   - **Error:** Clear error message (e.g., cannot audit `chrome://` pages) + "Retry" button.
 
 ## 6. Non-Goals (Out of Scope for v1)

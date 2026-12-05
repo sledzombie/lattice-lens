@@ -4,6 +4,11 @@
   "version": "0.1.0",
   "description": "Audit the active tab's TLS/QUIC connections and score post-quantum readiness.",
   "permissions": ["debugger", "storage", "activeTab"],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "background": {
     "service_worker": "background.js",
     "type": "module"

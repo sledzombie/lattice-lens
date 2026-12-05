@@ -6,6 +6,16 @@ export type CryptoTier =
 
 export type StatusColor = 'green' | 'yellow' | 'red';
 
+export type ScoreMode = 'static' | 'dynamic';
+
+export type OriginRole =
+  | 'primary'
+  | 'auth_payment'
+  | 'api'
+  | 'tracker_ads'
+  | 'cdn_static'
+  | 'other';
+
 export interface RawConnectionEvent {
   url: string;
   resourceType: string;
@@ -35,6 +45,9 @@ export interface AuditResult {
   overallScore: number;
   statusColor: StatusColor;
   capApplied?: string;
+  scoreMode?: ScoreMode;
+  scoreSummary?: string;
+  originRoles?: Record<string, OriginRole>;
   origins: OriginScore[];
 }
 

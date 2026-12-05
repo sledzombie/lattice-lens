@@ -1,4 +1,5 @@
 import {
+  findUnprobedWebSocketUrls,
   getAuditStorageKey,
   getSessionStorageKey,
 } from '../core/cdp.js';
@@ -9,6 +10,8 @@ export interface AuditSessionState {
   pageUrl: string;
   startedAt: number;
   pageLoaded: boolean;
+  finalizing: boolean;
+  wsProbes: Record<string, string>;
   events: RawConnectionEvent[];
 }
 
@@ -35,17 +38,22 @@ function enqueueTabOp<T>(tabId: number, op: () => Promise<T>): Promise<T> {
   return next;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isAuditSessionState(value: unknown): value is AuditSessionState {
-  if (typeof value !== 'object' || value === null) {
+  if (!isRecord(value)) {
     return false;
   }
-  const candidate = value as Record<string, unknown>;
   return (
-    typeof candidate['tabId'] === 'number' &&
-    typeof candidate['pageUrl'] === 'string' &&
-    typeof candidate['startedAt'] === 'number' &&
-    typeof candidate['pageLoaded'] === 'boolean' &&
-    Array.isArray(candidate['events'])
+    typeof value['tabId'] === 'number' &&
+    typeof value['pageUrl'] === 'string' &&
+    typeof value['startedAt'] === 'number' &&
+    typeof value['pageLoaded'] === 'boolean' &&
+    typeof value['finalizing'] === 'boolean' &&
+    isRecord(value['wsProbes']) &&
+    Array.isArray(value['events'])
   );
 }
 
@@ -66,6 +74,8 @@ export async function initAuditSession(
       pageUrl,
       startedAt,
       pageLoaded: false,
+      finalizing: false,
+      wsProbes: {},
       events: [],
     };
     await chrome.storage.session.set({ [key]: session });
@@ -77,7 +87,7 @@ export async function markAuditPageLoaded(tabId: number): Promise<boolean> {
     const key = getSessionStorageKey(tabId);
     const stored = await chrome.storage.session.get(key);
     const current = stored[key];
-    if (!isAuditSessionState(current)) {
+    if (!isAuditSessionState(current) || current.finalizing) {
       return false;
     }
 
@@ -95,20 +105,20 @@ export async function isAuditPageLoaded(tabId: number): Promise<boolean> {
     const key = getSessionStorageKey(tabId);
     const stored = await chrome.storage.session.get(key);
     const current = stored[key];
-    return isAuditSessionState(current) && current.pageLoaded;
+    return isAuditSessionState(current) && current.pageLoaded && !current.finalizing;
   });
 }
 
 export async function appendAuditEvent(
   tabId: number,
   event: RawConnectionEvent,
-): Promise<{ appended: boolean; pageLoaded: boolean }> {
+): Promise<{ appended: boolean; pageLoaded: boolean; finalizing: boolean }> {
   return enqueueTabOp(tabId, async () => {
     const key = getSessionStorageKey(tabId);
     const stored = await chrome.storage.session.get(key);
     const current = stored[key];
     if (!isAuditSessionState(current)) {
-      return { appended: false, pageLoaded: false };
+      return { appended: false, pageLoaded: false, finalizing: false };
     }
 
     const updated: AuditSessionState = {
@@ -116,13 +126,70 @@ export async function appendAuditEvent(
       events: [...current.events, event],
     };
     await chrome.storage.session.set({ [key]: updated });
-    return { appended: true, pageLoaded: current.pageLoaded };
+    return {
+      appended: true,
+      pageLoaded: current.pageLoaded,
+      finalizing: current.finalizing,
+    };
+  });
+}
+
+export async function recordWebSocketProbe(
+  tabId: number,
+  origin: string,
+  probeUrl: string,
+): Promise<{ recorded: boolean; pageLoaded: boolean; finalizing: boolean }> {
+  return enqueueTabOp(tabId, async () => {
+    const key = getSessionStorageKey(tabId);
+    const stored = await chrome.storage.session.get(key);
+    const current = stored[key];
+    if (!isAuditSessionState(current)) {
+      return { recorded: false, pageLoaded: false, finalizing: false };
+    }
+
+    if (current.wsProbes[origin] !== probeUrl) {
+      const updated: AuditSessionState = {
+        ...current,
+        wsProbes: { ...current.wsProbes, [origin]: probeUrl },
+      };
+      await chrome.storage.session.set({ [key]: updated });
+    }
+
+    return {
+      recorded: true,
+      pageLoaded: current.pageLoaded,
+      finalizing: current.finalizing,
+    };
   });
 }
 
 /**
- * Atomically reads and deletes the in-flight audit session for a tab so concurrent
- * triggers (quiet timer, hard timeout, STOP_AUDIT, onDetach) finalize at most once.
+ * Atomically marks the active audit session as finalizing so concurrent triggers
+ * (quiet timer, hard timeout, STOP_AUDIT) finalize at most once, and returns any
+ * `wss://`-only origins that still need a GET TLS probe before detaching.
+ */
+export async function beginAuditFinalization(
+  tabId: number,
+): Promise<string[] | null> {
+  return enqueueTabOp(tabId, async () => {
+    const key = getSessionStorageKey(tabId);
+    const stored = await chrome.storage.session.get(key);
+    const current = stored[key];
+    if (!isAuditSessionState(current) || current.finalizing) {
+      return null;
+    }
+
+    await chrome.storage.session.set({
+      [key]: { ...current, finalizing: true },
+    });
+
+    return findUnprobedWebSocketUrls(current.events, current.wsProbes);
+  });
+}
+
+/**
+ * Atomically reads and deletes the in-flight audit session for a tab, draining
+ * all previously queued event writes first.
  */
 export async function consumeAuditSession(
   tabId: number,

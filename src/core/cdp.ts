@@ -1,3 +1,4 @@
+import { normalizeOrigin } from './scoring.js';
 import type {
   AuditMessage,
   RawConnectionEvent,
@@ -10,12 +11,21 @@ export interface TargetAttachedInfo {
   waitingForDebugger: boolean;
 }
 
+export interface WebSocketCreatedInfo {
+  origin: string;
+  isSecure: boolean;
+  sanitizedUrl: string;
+  probeUrl: string | null;
+}
+
 export interface ParseNetworkEventOptions {
   isChildSession?: boolean;
 }
 
 export const QUIET_TIMEOUT_MS = 3_000;
 export const HARD_TIMEOUT_MS = 15_000;
+export const WS_PROBE_TIMEOUT_MS = 2_000;
+export const MAX_WS_PROBES = 5;
 
 export const BADGE_COLORS: Readonly<Record<StatusColor, string>> = {
   green: '#16a34a',
@@ -229,10 +239,129 @@ const NETWORK_ACTIVITY_METHODS = new Set([
   'Network.responseReceived',
   'Network.loadingFinished',
   'Network.loadingFailed',
+  'Network.webSocketCreated',
+  'Network.webSocketHandshakeResponseReceived',
 ]);
 
 export function isNetworkActivityMethod(method: string): boolean {
   return NETWORK_ACTIVITY_METHODS.has(method);
+}
+
+/**
+ * Parses a CDP `Network.webSocketCreated` event payload.
+ * Strips path and query parameters so auth tokens in WebSocket URLs are never probed or stored.
+ */
+export function parseWebSocketCreatedEvent(
+  params: unknown,
+): WebSocketCreatedInfo | null {
+  if (!isRecord(params)) {
+    return null;
+  }
+  const rawUrl = asNonEmptyString(params['url']);
+  if (!rawUrl) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return null;
+  }
+
+  const origin = normalizeOrigin(rawUrl);
+  if (origin === null) {
+    return null;
+  }
+
+  const isSecure = parsed.protocol === 'wss:';
+  return {
+    origin,
+    isSecure,
+    sanitizedUrl: `${parsed.protocol}//${parsed.host}/`,
+    probeUrl: isSecure ? `https://${parsed.host}/` : null,
+  };
+}
+
+/**
+ * Returns up to MAX_WS_PROBES `https://host/` URLs for `wss://` origins that have not yet
+ * produced a valid TLS/QUIC response event during the audit.
+ */
+export function findUnprobedWebSocketUrls(
+  events: readonly RawConnectionEvent[],
+  wsProbes: Readonly<Record<string, string>>,
+): string[] {
+  const seenWithProtocol = new Set<string>();
+  for (const event of events) {
+    if (event.protocol && event.protocol.trim().length > 0) {
+      const origin = normalizeOrigin(event.url);
+      if (origin !== null) {
+        seenWithProtocol.add(origin);
+      }
+    }
+  }
+
+  const urls: string[] = [];
+  for (const [origin, probeUrl] of Object.entries(wsProbes)) {
+    if (!seenWithProtocol.has(origin)) {
+      urls.push(probeUrl);
+      if (urls.length >= MAX_WS_PROBES) {
+        break;
+      }
+    }
+  }
+  return urls;
+}
+
+/**
+ * Ensures origins observed via `wss://` receive WebSocket (3x) weight without overriding
+ * real Document/XHR/Fetch resource types (preserving weakest-link cap semantics).
+ */
+export function applyWebSocketResourceType(
+  events: readonly RawConnectionEvent[],
+  wsProbes: Readonly<Record<string, string>>,
+  probedUrls: readonly string[] = [],
+): RawConnectionEvent[] {
+  const wsOrigins = new Set(Object.keys(wsProbes));
+  if (wsOrigins.size === 0) {
+    return [...events];
+  }
+
+  const probedUrlSet = new Set(probedUrls);
+
+  return events.map((event) => {
+    const origin = normalizeOrigin(event.url);
+    if (origin === null || !wsOrigins.has(origin)) {
+      return event;
+    }
+
+    const lowerType = event.resourceType.trim().toLowerCase();
+    if (lowerType === 'document') {
+      return event;
+    }
+
+    // Re-tag our own GET TLS probe responses strictly as WebSocket so they get
+    // 3x WebSocket weight without falsely acting as a page Fetch API call.
+    if (probedUrlSet.has(event.url) && lowerType === 'fetch') {
+      return { ...event, resourceType: 'WebSocket' };
+    }
+
+    // If a same-host WebSocket origin only saw lower-weight assets (e.g., Image/Script),
+    // promote to WebSocket weight while leaving XHR/Fetch/WebSocket intact.
+    if (
+      lowerType !== 'xhr' &&
+      lowerType !== 'fetch' &&
+      lowerType !== 'websocket'
+    ) {
+      return { ...event, resourceType: 'WebSocket' };
+    }
+
+    return event;
+  });
 }
 
 export function formatDetachReason(reason: string): string {
