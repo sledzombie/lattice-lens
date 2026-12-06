@@ -29,6 +29,12 @@ Lattice Lens audits the active tab in one click and lists every server with its 
 - **Use this only if you know what you are doing.** Lattice Lens is a personal, unpacked developer extension. It uses `chrome.debugger`, which is a privileged browser permission. Inspect the code yourself and consider running an independent red-team review with AI coding agents before loading it in your browser.
 - **Not all web traffic is sensitive.** A lower score does not automatically mean a site is unsafe. Public assets such as static icons, fonts, or images served over a CDN without ML-KEM carry little to no harvest-now-decrypt-later risk compared to login, payment, healthcare, or private API endpoints. Check the per-server list to see whether a lagging server actually handles sensitive data.
 
+## Demo
+
+<p align="center">
+  <img src="./docs/demo.gif" alt="Lattice Lens demo auditing a tab, showing origin breakdown, and answering a question in Ask AI" width="420" />
+</p>
+
 ## How It Works
 
 Lattice Lens runs only when you ask it to. It does not monitor your browsing in the background.
