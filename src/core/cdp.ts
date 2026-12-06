@@ -1,4 +1,5 @@
 import { normalizeOrigin } from './scoring.js';
+import type { OriginAggregate } from './scoring.js';
 import type {
   AuditMessage,
   RawConnectionEvent,
@@ -20,13 +21,18 @@ export interface WebSocketCreatedInfo {
 
 export interface ParseNetworkEventOptions {
   isChildSession?: boolean;
+  rootFrameId?: string;
+  isWebSocketProbe?: boolean;
 }
 
 export const QUIET_TIMEOUT_MS = 3_000;
 export const HARD_TIMEOUT_MS = 15_000;
 export const WS_PROBE_TIMEOUT_MS = 2_000;
 export const MAX_WS_PROBES = 5;
+export const MAX_WS_PROBES_RECORDED = 20;
+export const MAX_SESSION_EVENTS = 400;
 export const MAX_CERT_DOMAINS = 3;
+export const MAX_CERT_SUBJECT_LEN = 128;
 
 const TWO_PART_TLDS = new Set([
   'co.uk',
@@ -147,6 +153,90 @@ export function getBadgeColor(statusColor: StatusColor): string {
   return BADGE_COLORS[statusColor];
 }
 
+function sanitizeText(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const cleaned = value
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+/**
+ * Strips path, query string, and fragment from an http(s)/ws(s) URL so sensitive
+ * tokens are never persisted in chrome.storage.session.
+ */
+export function sanitizeNetworkUrl(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'https:' &&
+    parsed.protocol !== 'ws:' &&
+    parsed.protocol !== 'wss:'
+  ) {
+    return null;
+  }
+  return `${parsed.protocol}//${parsed.host}/`;
+}
+
+export function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (!lower) {
+    return true;
+  }
+  // Single-label hostnames (e.g. intranet, router) without IPv6 colons are local-only.
+  if (!lower.includes('.') && !lower.includes(':')) {
+    return true;
+  }
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.lan') ||
+    lower.endsWith('.home.arpa') ||
+    lower === '::' ||
+    lower === '::1' ||
+    lower === '0.0.0.0' ||
+    lower.startsWith('127.') ||
+    lower.startsWith('10.') ||
+    lower.startsWith('192.168.') ||
+    lower.startsWith('169.254.') ||
+    lower.startsWith('::ffff:') ||
+    /^f[cd][0-9a-f]{2}:/.test(lower) ||
+    /^fe[89ab][0-9a-f]:/.test(lower)
+  ) {
+    return true;
+  }
+  const match172 = /^172\.(\d+)\./.exec(lower);
+  if (match172 && match172[1] !== undefined) {
+    const second = Number(match172[1]);
+    if (second >= 16 && second <= 31) {
+      return true;
+    }
+  }
+  const match100 = /^100\.(\d+)\./.exec(lower);
+  if (match100 && match100[1] !== undefined) {
+    const second = Number(match100[1]);
+    if (second >= 64 && second <= 127) {
+      return true;
+    }
+  }
+  return false;
+}
 export function isAuditMessage(value: unknown): value is AuditMessage {
   if (!isRecord(value)) {
     return false;
@@ -197,32 +287,36 @@ export function validateAuditableUrl(url: string | undefined): string | null {
   return null;
 }
 
-/**
- * Parses a CDP `Network.responseReceived` event payload into a `RawConnectionEvent`.
- * For child sessions (OOPIFs / workers), maps `Document` to `Subdocument` so iframe HTML
- * receives Subdocument weighting and does not masquerade as the tab's top-level Document.
- */
-export function parseNetworkResponseEvent(
-  params: unknown,
-  options: ParseNetworkEventOptions = {},
+function parseResponseObject(
+  response: Record<string, unknown>,
+  rawResourceType: unknown,
+  frameId: unknown,
+  options: ParseNetworkEventOptions,
 ): RawConnectionEvent | null {
-  if (!isRecord(params)) {
+  const rawUrl = asNonEmptyString(response['url']);
+  if (!rawUrl) {
     return null;
   }
 
-  const response = params['response'];
-  if (!isRecord(response)) {
+  const sanitizedUrl = sanitizeNetworkUrl(rawUrl);
+  if (sanitizedUrl === null) {
     return null;
   }
 
-  const url = asNonEmptyString(response['url']);
-  if (!url) {
-    return null;
-  }
+  let resourceType = options.isWebSocketProbe
+    ? 'WebSocket'
+    : (asNonEmptyString(rawResourceType) ?? 'Other');
 
-  let resourceType = asNonEmptyString(params['type']) ?? 'Other';
-  if (options.isChildSession && resourceType.toLowerCase() === 'document') {
-    resourceType = 'Subdocument';
+  if (!options.isWebSocketProbe && resourceType.toLowerCase() === 'document') {
+    const parsedFrameId = asNonEmptyString(frameId);
+    const isSubframe =
+      options.isChildSession === true ||
+      (options.rootFrameId !== undefined &&
+        parsedFrameId !== undefined &&
+        parsedFrameId !== options.rootFrameId);
+    if (isSubframe) {
+      resourceType = 'Subdocument';
+    }
   }
 
   const fromDiskCache = response['fromDiskCache'] === true;
@@ -243,10 +337,13 @@ export function parseNetworkResponseEvent(
 
   const securityDetails = response['securityDetails'];
   if (isRecord(securityDetails)) {
-    protocol = asNonEmptyString(securityDetails['protocol']);
-    keyExchangeGroup = asNonEmptyString(securityDetails['keyExchangeGroup']);
-    cipher = asNonEmptyString(securityDetails['cipher']);
-    certSubject = asNonEmptyString(securityDetails['subjectName']);
+    protocol = sanitizeText(securityDetails['protocol'], 40);
+    keyExchangeGroup = sanitizeText(securityDetails['keyExchangeGroup'], 64);
+    cipher = sanitizeText(securityDetails['cipher'], 64);
+    certSubject = sanitizeText(
+      securityDetails['subjectName'],
+      MAX_CERT_SUBJECT_LEN,
+    );
     certDomains = extractCertDomains(certSubject, securityDetails['sanList']);
   }
 
@@ -255,12 +352,7 @@ export function parseNetworkResponseEvent(
   // without marking securityState as insecure. Treat those uninspectable events as
   // cached so they do not falsely overwrite real TLS 1.3/QUIC details as plaintext.
   if (protocol === undefined) {
-    let scheme = '';
-    try {
-      scheme = new URL(url).protocol;
-    } catch {
-      scheme = '';
-    }
+    const scheme = new URL(sanitizedUrl).protocol;
     const securityState = asNonEmptyString(
       response['securityState'],
     )?.toLowerCase();
@@ -274,7 +366,7 @@ export function parseNetworkResponseEvent(
   }
 
   const event: RawConnectionEvent = {
-    url,
+    url: sanitizedUrl,
     resourceType,
     fromCache,
   };
@@ -296,6 +388,57 @@ export function parseNetworkResponseEvent(
   }
 
   return event;
+}
+
+/**
+ * Parses a CDP `Network.responseReceived` event payload into a `RawConnectionEvent`.
+ * For child sessions (OOPIFs / workers) or non-root frames, maps `Document` to `Subdocument`
+ * so iframe HTML receives Subdocument weighting and does not masquerade as the main Document.
+ */
+export function parseNetworkResponseEvent(
+  params: unknown,
+  options: ParseNetworkEventOptions = {},
+): RawConnectionEvent | null {
+  if (!isRecord(params)) {
+    return null;
+  }
+
+  const response = params['response'];
+  if (!isRecord(response)) {
+    return null;
+  }
+
+  return parseResponseObject(
+    response,
+    params['type'],
+    params['frameId'],
+    options,
+  );
+}
+
+/**
+ * Parses an intermediate `redirectResponse` carried on CDP `Network.requestWillBeSent`
+ * so redirect hops' TLS metadata is captured before the final destination response.
+ */
+export function parseRedirectResponseEvent(
+  params: unknown,
+  options: ParseNetworkEventOptions = {},
+): RawConnectionEvent | null {
+  if (!isRecord(params)) {
+    return null;
+  }
+
+  const redirectResponse = params['redirectResponse'];
+  if (!isRecord(redirectResponse)) {
+    return null;
+  }
+
+  return parseResponseObject(
+    redirectResponse,
+    params['type'],
+    params['frameId'],
+    options,
+  );
 }
 
 /**
@@ -370,11 +513,12 @@ export function parseWebSocketCreatedEvent(
   }
 
   const isSecure = parsed.protocol === 'wss:';
+  const canProbe = isSecure && !isPrivateOrLocalHostname(parsed.hostname);
   return {
     origin,
     isSecure,
     sanitizedUrl: `${parsed.protocol}//${parsed.host}/`,
-    probeUrl: isSecure ? `https://${parsed.host}/` : null,
+    probeUrl: canProbe ? `https://${parsed.host}/` : null,
   };
 }
 
@@ -409,20 +553,44 @@ export function findUnprobedWebSocketUrls(
 }
 
 /**
+ * Returns up to MAX_WS_PROBES `https://host/` URLs for `wss://` origins that have not yet
+ * produced a valid TLS/QUIC observation in the incremental origin aggregates.
+ */
+export function findUnprobedWebSocketUrlsFromAggregates(
+  byOrigin: Readonly<Record<string, OriginAggregate>>,
+  wsProbes: Readonly<Record<string, string>>,
+): string[] {
+  const urls: string[] = [];
+  for (const [origin, probeUrl] of Object.entries(wsProbes)) {
+    const existing = Object.prototype.hasOwnProperty.call(byOrigin, origin)
+      ? byOrigin[origin]
+      : undefined;
+    const hasProtocol =
+      existing !== undefined && existing.score.protocol.trim().length > 0;
+    if (!hasProtocol) {
+      urls.push(probeUrl);
+      if (urls.length >= MAX_WS_PROBES) {
+        break;
+      }
+    }
+  }
+  return urls;
+}
+
+/**
  * Ensures origins observed via `wss://` receive WebSocket (3x) weight without overriding
  * real Document/XHR/Fetch resource types (preserving weakest-link cap semantics).
+ * Synthetic probe requests must be tagged as `WebSocket` at capture time via `requestId`,
+ * never matched by sanitized URL, so genuine page `Fetch` requests cannot lose the 0 cap.
  */
 export function applyWebSocketResourceType(
   events: readonly RawConnectionEvent[],
   wsProbes: Readonly<Record<string, string>>,
-  probedUrls: readonly string[] = [],
 ): RawConnectionEvent[] {
   const wsOrigins = new Set(Object.keys(wsProbes));
   if (wsOrigins.size === 0) {
     return [...events];
   }
-
-  const probedUrlSet = new Set(probedUrls);
 
   return events.map((event) => {
     const origin = normalizeOrigin(event.url);
@@ -431,27 +599,17 @@ export function applyWebSocketResourceType(
     }
 
     const lowerType = event.resourceType.trim().toLowerCase();
-    if (lowerType === 'document') {
+    // Never downgrade Document, XHR, or Fetch to WebSocket.
+    if (
+      lowerType === 'document' ||
+      lowerType === 'xhr' ||
+      lowerType === 'fetch' ||
+      lowerType === 'websocket'
+    ) {
       return event;
     }
 
-    // Re-tag our own GET TLS probe responses strictly as WebSocket so they get
-    // 3x WebSocket weight without falsely acting as a page Fetch API call.
-    if (probedUrlSet.has(event.url) && lowerType === 'fetch') {
-      return { ...event, resourceType: 'WebSocket' };
-    }
-
-    // If a same-host WebSocket origin only saw lower-weight assets (e.g., Image/Script),
-    // promote to WebSocket weight while leaving XHR/Fetch/WebSocket intact.
-    if (
-      lowerType !== 'xhr' &&
-      lowerType !== 'fetch' &&
-      lowerType !== 'websocket'
-    ) {
-      return { ...event, resourceType: 'WebSocket' };
-    }
-
-    return event;
+    return { ...event, resourceType: 'WebSocket' };
   });
 }
 

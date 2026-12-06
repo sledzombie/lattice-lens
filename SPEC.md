@@ -71,6 +71,7 @@ Lock these types before building the background worker or popup UI:
 1. Compute weighted average: `round(sum(origin.baseScore * origin.weight) / sum(origin.weight))`.
 2. Apply weakest-link caps:
    - If **any** origin with a `Document`, `XHR`, or `Fetch` request is `insecure` (0) → cap `overallScore` at **`0`** (`capApplied: "Plaintext or insecure primary/API origin"`).
+   - Else if the **main `Document` origin** is `legacy` (30) → cap `overallScore` at **`49`** (`capApplied: "Main document uses legacy TLS 1.2"`).
    - Else if the **main `Document` origin** is `classical_modern` (65) → cap `overallScore` at **`79`** (`capApplied: "Main document lacks PQC key exchange"`).
 3. Map final `overallScore` to `StatusColor`:
    - `green`: 80–100 (PQC-ready)
@@ -98,7 +99,7 @@ Lock these types before building the background worker or popup UI:
 - States:
   - **Idle:** "Audit Tab" button + brief note that the tab will reload with cache bypassed.
   - **Auditing:** Spinner + "Auditing connections…" + "Stop" button.
-  - **Complete:** One single color-coded score pill (e.g., `PQC Ready · 96 / 100`, `Classical · 65 / 100`, `Legacy / Insecure · 30 / 100`, showing **Static** when AI is off or **Dynamic** when a cloud model is configured via the header **AI** drawer), optional `capApplied` warning banner, optional 1-sentence dynamic score rationale, "Re-Audit" button, and a scrollable list of `origins` sorted by **lowest `baseScore` first** (then highest `weight`), with a color-coded dot per row matching its tier and subtle inline `Owner · Role` tags in dynamic mode. When Cloud AI is enabled, a segmented **Origins | Ask AI** tab switcher lets the user ask follow-up questions grounded in the tab's audit data and scoring rules (persisted per audit under `chat_${tabId}` in `chrome.storage.session`).
+  - **Complete:** One single color-coded score pill (e.g., `PQC Ready · 96 / 100`, `Classical · 65 / 100`, `Legacy / Insecure · 30 / 100`, showing **Static** when AI is off or **Dynamic** when OpenRouter is configured via the header **AI** drawer using `optional_host_permissions` pinned to `https://openrouter.ai/*`), optional `capApplied` warning banner, optional 1-sentence dynamic score rationale, "Re-Audit" button, and a scrollable list of `origins` sorted by **lowest `baseScore` first** (then highest `weight`), with a color-coded dot per row matching its tier and subtle inline `Owner · Role` tags in dynamic mode. When OpenRouter is enabled, a segmented **Origins | Ask AI** tab switcher lets the user ask follow-up questions grounded in the tab's audit data and scoring rules (persisted per audit under `chat_${tabId}` in `chrome.storage.session`, with optional OpenRouter web search).
   - **Error:** Clear error message (e.g., cannot audit `chrome://` pages) + "Retry" button.
 
 ## 6. Non-Goals (Out of Scope for v1)

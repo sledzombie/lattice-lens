@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyWebSocketWeightToAggregates,
   classifyEvent,
+  createOriginAggregateState,
+  getFullUrlOrigin,
   getResourceWeight,
+  mergeEventIntoAggregateState,
   normalizeOrigin,
+  scoreAggregateState,
   scoreConnections,
   scoreToStatusColor,
 } from './scoring.js';
@@ -42,6 +47,16 @@ describe('normalizeOrigin', () => {
     expect(normalizeOrigin('blob:https://example.com/1234')).toBeNull();
     expect(normalizeOrigin('about:blank')).toBeNull();
     expect(normalizeOrigin('not a url')).toBeNull();
+  });
+
+  it('getFullUrlOrigin distinguishes http:// from https:// on matching ports', () => {
+    expect(getFullUrlOrigin('http://example.com:8080/a')).toBe(
+      'http://example.com:8080',
+    );
+    expect(getFullUrlOrigin('https://example.com:8080/a')).toBe(
+      'https://example.com:8080',
+    );
+    expect(getFullUrlOrigin('chrome://settings')).toBeNull();
   });
 });
 
@@ -369,6 +384,34 @@ describe('scoreConnections', () => {
     expect(result.capApplied).toBeUndefined();
   });
 
+  it('caps overallScore at 49 (red) when the main Document origin uses legacy TLS 1.2 even with many PQC assets', () => {
+    const events: RawConnectionEvent[] = [
+      {
+        url: 'https://legacy-main.example.com/',
+        resourceType: 'Document',
+        fromCache: false,
+        protocol: 'TLS 1.2',
+        keyExchangeGroup: 'P-256',
+      },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        url: `https://img-${i}.cdn.example.com/pic.png`,
+        resourceType: 'Image',
+        fromCache: false,
+        protocol: 'TLS 1.3',
+        keyExchangeGroup: 'X25519MLKEM768',
+      })),
+    ];
+
+    // Weighted avg = (30*3 + 9*100*1) / 12 = 990 / 12 = 82.5 -> 83, capped at 49
+    const result = scoreConnections(events, {
+      ...BASE_CONTEXT,
+      pageUrl: 'https://legacy-main.example.com/',
+    });
+    expect(result.overallScore).toBe(49);
+    expect(result.statusColor).toBe('red');
+    expect(result.capApplied).toBe('Main document uses legacy TLS 1.2');
+  });
+
   it('caps overallScore at 79 when the main Document origin is classical_modern and weighted avg exceeds 79', () => {
     const events: RawConnectionEvent[] = [
       {
@@ -464,5 +507,91 @@ describe('scoreConnections', () => {
     });
     expect(result.overallScore).toBe(79);
     expect(result.capApplied).toBe('Main document lacks PQC key exchange');
+  });
+
+  it('caps overallScore at 79 when no Document response was observed (even with a same-origin PQC Image)', () => {
+    const events: RawConnectionEvent[] = [
+      {
+        url: 'https://example.com/',
+        resourceType: 'Image',
+        fromCache: false,
+        protocol: 'TLS 1.3',
+        keyExchangeGroup: 'X25519MLKEM768',
+      },
+    ];
+
+    const result = scoreConnections(events, BASE_CONTEXT);
+    expect(result.overallScore).toBe(79);
+    expect(result.statusColor).toBe('yellow');
+    expect(result.capApplied).toBe('Main document TLS was not verified');
+  });
+
+  it('incrementally aggregates origins while accepting worse evidence on known origins even after maxOrigins limit', () => {
+    const state = createOriginAggregateState();
+    expect(
+      mergeEventIntoAggregateState(
+        state,
+        {
+          url: 'https://example.com/',
+          resourceType: 'Document',
+          fromCache: false,
+          protocol: 'TLS 1.3',
+          keyExchangeGroup: 'X25519MLKEM768',
+        },
+        2,
+      ),
+    ).toBe(true);
+    expect(
+      mergeEventIntoAggregateState(
+        state,
+        {
+          url: 'https://cdn.example.com/',
+          resourceType: 'Image',
+          fromCache: false,
+          protocol: 'TLS 1.3',
+          keyExchangeGroup: 'X25519MLKEM768',
+        },
+        2,
+      ),
+    ).toBe(true);
+    // 3rd distinct origin is omitted and marks truncated
+    expect(
+      mergeEventIntoAggregateState(
+        state,
+        {
+          url: 'https://extra.example.com/',
+          resourceType: 'Image',
+          fromCache: false,
+          protocol: 'TLS 1.3',
+          keyExchangeGroup: 'X25519MLKEM768',
+        },
+        2,
+      ),
+    ).toBe(false);
+    expect(state.truncated).toBe(true);
+
+    // Worse connection on an ALREADY KNOWN origin MUST still be merged!
+    expect(
+      mergeEventIntoAggregateState(
+        state,
+        {
+          url: 'https://example.com/',
+          resourceType: 'Fetch',
+          fromCache: false,
+          protocol: 'TLS 1.2',
+          keyExchangeGroup: 'P-256',
+        },
+        2,
+      ),
+    ).toBe(true);
+
+    applyWebSocketWeightToAggregates(state, ['cdn.example.com:443']);
+    const result = scoreAggregateState(state, BASE_CONTEXT);
+    expect(result.origins).toHaveLength(2);
+    expect(result.overallScore).toBe(49);
+    expect(result.capApplied).toBe('Main document uses legacy TLS 1.2');
+    const cdn = result.origins.find((o) => o.origin === 'cdn.example.com:443');
+    expect(cdn?.weight).toBe(3);
+    expect(cdn?.resourceTypes).toContain('WebSocket');
   });
 });

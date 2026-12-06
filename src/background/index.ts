@@ -2,26 +2,42 @@ import {
   HARD_TIMEOUT_MS,
   QUIET_TIMEOUT_MS,
   WS_PROBE_TIMEOUT_MS,
-  applyWebSocketResourceType,
   formatDetachReason,
   getBadgeColor,
   isAuditMessage,
   isNetworkActivityMethod,
   parseNetworkResponseEvent,
+  parseRedirectResponseEvent,
   parseTargetAttachedEvent,
   parseWebSocketCreatedEvent,
+  sanitizeNetworkUrl,
   validateAuditableUrl,
 } from '../core/cdp.js';
 import type { TargetAttachedInfo } from '../core/cdp.js';
-import { scoreConnections } from '../core/scoring.js';
+import {
+  AI_CONFIG_STORAGE_KEY,
+  OPENROUTER_ORIGIN_PATTERN,
+  isOpenRouterConfig,
+} from '../core/risk.js';
+import {
+  applyWebSocketWeightToAggregates,
+  getFullUrlOrigin,
+  scoreAggregateState,
+} from '../core/scoring.js';
 import type { AuditResult, RawConnectionEvent } from '../core/types.js';
-import { maybeApplyDynamicScore } from './ai.js';
+import {
+  isOpenRouterActive,
+  maybeApplyDynamicScore,
+} from '../shared/openrouter.js';
 import {
   appendAuditEvent,
   beginAuditFinalization,
+  clearOrphanedAudits,
   clearTabAuditData,
   clearTabChatData,
   consumeAuditSession,
+  getStoredAuditResult,
+  hasActiveAuditSession,
   initAuditSession,
   isAuditPageLoaded,
   markAuditPageLoaded,
@@ -30,8 +46,20 @@ import {
 } from './storage.js';
 
 interface TabTimers {
+  generation: string;
   quiet?: ReturnType<typeof setTimeout>;
   hard?: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveProbeContext {
+  urls: Set<string>;
+  requestIds: Set<string>;
+}
+
+interface PendingStaticAudit {
+  generation: string;
+  result: AuditResult;
+  truncated: boolean;
 }
 
 const CDP_PROTOCOL_VERSION = '1.3';
@@ -47,13 +75,45 @@ const AUTO_ATTACH_PARAMS = {
   ],
 };
 
-// Ephemeral timer handles for currently active (<= 15s) audits; all audit data
-// is persisted in chrome.storage.session.
+// Ephemeral handles for active audits (<= 15s + AI scoring); captured state is
+// persisted in chrome.storage.session and isolated by generation ID.
 const tabTimers = new Map<number, TabTimers>();
+const activeGenerations = new Map<number, string>();
+const activeAiAborts = new Map<number, AbortController>();
+const pendingStaticAudits = new Map<number, PendingStaticAudit>();
+const rootFrameIds = new Map<number, string>();
+const activeProbeContexts = new Map<number, ActiveProbeContext>();
 
-function clearTabTimers(tabId: number): void {
+async function reconcileStartup(): Promise<void> {
+  const attachedTabIds = new Set<number>();
+  try {
+    const targets = await chrome.debugger.getTargets();
+    for (const target of targets) {
+      if (target.attached && typeof target.tabId === 'number') {
+        attachedTabIds.add(target.tabId);
+      }
+    }
+  } catch {
+    // Ignore if debugger target enumeration fails.
+  }
+  await clearOrphanedAudits(attachedTabIds);
+}
+
+const startupReady: Promise<void> = reconcileStartup().catch(() => undefined);
+
+function makeGenerationId(): string {
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function clearTabTimers(tabId: number, expectedGeneration?: string): void {
   const timers = tabTimers.get(tabId);
   if (!timers) {
+    return;
+  }
+  if (
+    expectedGeneration !== undefined &&
+    timers.generation !== expectedGeneration
+  ) {
     return;
   }
   if (timers.quiet !== undefined) {
@@ -65,28 +125,59 @@ function clearTabTimers(tabId: number): void {
   tabTimers.delete(tabId);
 }
 
+function cancelActiveAi(tabId: number): void {
+  const controller = activeAiAborts.get(tabId);
+  if (controller) {
+    controller.abort();
+    activeAiAborts.delete(tabId);
+  }
+  pendingStaticAudits.delete(tabId);
+}
+
 function resetQuietTimer(tabId: number): void {
-  const existing = tabTimers.get(tabId) ?? {};
+  const generation = activeGenerations.get(tabId);
+  if (!generation) {
+    return;
+  }
+  const existing = tabTimers.get(tabId) ?? { generation };
   if (existing.quiet !== undefined) {
     clearTimeout(existing.quiet);
   }
+  existing.generation = generation;
   existing.quiet = setTimeout(() => {
-    void finishAudit(tabId);
+    void finishAudit(tabId, generation).catch(() => undefined);
   }, QUIET_TIMEOUT_MS);
   tabTimers.set(tabId, existing);
 }
 
-function startHardTimer(tabId: number): void {
+function startHardTimer(tabId: number, generation: string): void {
   clearTabTimers(tabId);
   const timers: TabTimers = {
+    generation,
     hard: setTimeout(() => {
-      void finishAudit(tabId);
+      void finishAudit(tabId, generation).catch(() => undefined);
     }, HARD_TIMEOUT_MS),
   };
   tabTimers.set(tabId, timers);
 }
 
 async function safeDetach(tabId: number): Promise<void> {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, 'Network.setCacheDisabled', {
+      cacheDisabled: false,
+    });
+  } catch {
+    // Best-effort restore before detaching.
+  }
+  try {
+    await chrome.debugger.sendCommand(
+      { tabId },
+      'Network.setBypassServiceWorker',
+      { bypass: false },
+    );
+  } catch {
+    // Best-effort restore before detaching.
+  }
   try {
     await chrome.debugger.detach({ tabId });
   } catch {
@@ -125,10 +216,12 @@ async function persistError(
   tabId: number,
   pageUrl: string,
   errorMessage: string,
+  expectedGeneration?: string,
 ): Promise<void> {
+  const safeUrl = sanitizeNetworkUrl(pageUrl) ?? '';
   const errorResult: AuditResult = {
     tabId,
-    pageUrl,
+    pageUrl: safeUrl,
     auditedAt: Date.now(),
     status: 'error',
     errorMessage,
@@ -136,8 +229,15 @@ async function persistError(
     statusColor: 'red',
     origins: [],
   };
-  await saveAuditResult(errorResult);
-  await clearBadge(tabId);
+  const saved = await saveAuditResult(
+    errorResult,
+    expectedGeneration !== undefined
+      ? () => activeGenerations.get(tabId) === expectedGeneration
+      : undefined,
+  );
+  if (saved) {
+    await clearBadge(tabId);
+  }
 }
 
 function extractErrorMessage(error: unknown): string {
@@ -147,30 +247,114 @@ function extractErrorMessage(error: unknown): string {
   return 'Failed to audit this tab.';
 }
 
+function appendTruncationNote(
+  result: AuditResult,
+  truncated: boolean,
+): AuditResult {
+  if (!truncated) {
+    return result;
+  }
+  const note = 'Capture limit reached; some additional origins were omitted.';
+  const existing = result.scoreSummary?.trim();
+  return {
+    ...result,
+    scoreSummary: existing ? `${existing} (${note})` : note,
+  };
+}
+
+async function publishCompletedResult(
+  tabId: number,
+  generation: string,
+  result: AuditResult,
+  truncated: boolean,
+): Promise<void> {
+  if (activeGenerations.get(tabId) !== generation) {
+    return;
+  }
+
+  try {
+    const liveTab = await chrome.tabs.get(tabId);
+    const liveFullOrigin = liveTab.url ? getFullUrlOrigin(liveTab.url) : null;
+    const auditedFullOrigin = getFullUrlOrigin(result.pageUrl);
+    if (
+      liveFullOrigin === null ||
+      auditedFullOrigin === null ||
+      liveFullOrigin !== auditedFullOrigin
+    ) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  const annotated = appendTruncationNote(result, truncated);
+  const saved = await saveAuditResult(
+    annotated,
+    () => activeGenerations.get(tabId) === generation,
+  );
+  if (saved && activeGenerations.get(tabId) === generation) {
+    await updateBadge(annotated);
+  }
+}
+
+async function getRootFrameId(tabId: number): Promise<string | null> {
+  try {
+    const tree = (await chrome.debugger.sendCommand(
+      { tabId },
+      'Page.getFrameTree',
+    )) as { frameTree?: { frame?: { id?: string } } } | undefined;
+    const frameId = tree?.frameTree?.frame?.id;
+    return typeof frameId === 'string' && frameId.length > 0 ? frameId : null;
+  } catch {
+    return null;
+  }
+}
+
 async function startAudit(tabId: number): Promise<void> {
+  await startupReady;
+
+  const generation = makeGenerationId();
+  activeGenerations.set(tabId, generation);
   clearTabTimers(tabId);
-  await consumeAuditSession(tabId);
+  cancelActiveAi(tabId);
+  activeProbeContexts.delete(tabId);
+  rootFrameIds.delete(tabId);
+  await consumeAuditSession(tabId).catch(() => null);
   await safeDetach(tabId);
 
-  let pageUrl = '';
+  if (activeGenerations.get(tabId) !== generation) {
+    return;
+  }
+
+  let rawUrl = '';
   try {
     const tab = await chrome.tabs.get(tabId);
-    pageUrl = tab.url ?? '';
+    rawUrl = tab.url ?? '';
   } catch {
-    await persistError(tabId, '', 'Could not find the active tab.');
+    await persistError(
+      tabId,
+      '',
+      'Could not find the active tab.',
+      generation,
+    );
     return;
   }
 
-  const validationError = validateAuditableUrl(pageUrl);
+  if (activeGenerations.get(tabId) !== generation) {
+    return;
+  }
+
+  const validationError = validateAuditableUrl(rawUrl);
   if (validationError !== null) {
-    await persistError(tabId, pageUrl, validationError);
+    await persistError(tabId, rawUrl, validationError, generation);
     return;
   }
 
+  const safePageUrl = sanitizeNetworkUrl(rawUrl) ?? '';
   const startedAt = Date.now();
   const auditingState: AuditResult = {
     tabId,
-    pageUrl,
+    pageUrl: safePageUrl,
     auditedAt: startedAt,
     status: 'auditing',
     overallScore: 0,
@@ -178,14 +362,36 @@ async function startAudit(tabId: number): Promise<void> {
     origins: [],
   };
 
-  await saveAuditResult(auditingState);
+  const savedAuditing = await saveAuditResult(
+    auditingState,
+    () => activeGenerations.get(tabId) === generation,
+  );
+  if (!savedAuditing) {
+    return;
+  }
   await clearTabChatData(tabId);
-  await initAuditSession(tabId, pageUrl, startedAt);
+  await initAuditSession(tabId, generation, safePageUrl, startedAt);
   await clearBadge(tabId);
 
+  if (activeGenerations.get(tabId) !== generation) {
+    await consumeAuditSession(tabId, generation).catch(() => null);
+    return;
+  }
+
   try {
+    startHardTimer(tabId, generation);
     await chrome.debugger.attach({ tabId }, CDP_PROTOCOL_VERSION);
+    if (activeGenerations.get(tabId) !== generation) {
+      await safeDetach(tabId);
+      return;
+    }
+
     await chrome.debugger.sendCommand({ tabId }, 'Page.enable');
+    const rootFrameId = await getRootFrameId(tabId);
+    if (rootFrameId !== null && activeGenerations.get(tabId) === generation) {
+      rootFrameIds.set(tabId, rootFrameId);
+    }
+
     await chrome.debugger.sendCommand({ tabId }, 'Network.enable');
     await chrome.debugger.sendCommand({ tabId }, 'Network.setCacheDisabled', {
       cacheDisabled: true,
@@ -204,15 +410,45 @@ async function startAudit(tabId: number): Promise<void> {
       'Target.setAutoAttach',
       AUTO_ATTACH_PARAMS,
     );
-    startHardTimer(tabId);
+
+    if (activeGenerations.get(tabId) !== generation) {
+      await safeDetach(tabId);
+      return;
+    }
+
     await chrome.debugger.sendCommand({ tabId }, 'Page.reload', {
       ignoreCache: true,
     });
   } catch (error) {
-    clearTabTimers(tabId);
-    await consumeAuditSession(tabId);
+    clearTabTimers(tabId, generation);
+    rootFrameIds.delete(tabId);
+    await consumeAuditSession(tabId, generation).catch(() => null);
     await safeDetach(tabId);
-    await persistError(tabId, pageUrl, extractErrorMessage(error));
+    await persistError(
+      tabId,
+      safePageUrl,
+      extractErrorMessage(error),
+      generation,
+    );
+  }
+}
+
+async function getIsolatedContextId(tabId: number): Promise<number | null> {
+  try {
+    const frameId = rootFrameIds.get(tabId) ?? (await getRootFrameId(tabId));
+    if (!frameId) {
+      return null;
+    }
+    const world = (await chrome.debugger.sendCommand(
+      { tabId },
+      'Page.createIsolatedWorld',
+      { frameId, worldName: 'lattice_lens_probe', grantUniveralAccess: false },
+    )) as { executionContextId?: number } | undefined;
+    return typeof world?.executionContextId === 'number'
+      ? world.executionContextId
+      : null;
+  } catch {
+    return null;
   }
 }
 
@@ -224,16 +460,40 @@ async function probeWebSocketOrigins(
     return;
   }
 
+  // Run inside an isolated world so untrusted page scripts cannot tamper with
+  // Promise, fetch, AbortController, or timers.
+  const contextId = await getIsolatedContextId(tabId);
+  if (contextId === null) {
+    return;
+  }
+
+  activeProbeContexts.set(tabId, {
+    urls: new Set(probeUrls),
+    requestIds: new Set(),
+  });
+
+  // Cancel response bodies immediately after headers arrive so slow bodies
+  // never outlive the probe timeout.
   const expression = `Promise.allSettled(${JSON.stringify(probeUrls)}.map((u) => {
     const c = new AbortController();
     const t = setTimeout(() => c.abort(), ${WS_PROBE_TIMEOUT_MS});
-    return fetch(u, { method: 'GET', mode: 'no-cors', cache: 'no-store', signal: c.signal })
-      .finally(() => clearTimeout(t));
+    return fetch(u, {
+      method: 'GET',
+      mode: 'no-cors',
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      signal: c.signal
+    }).then((res) => {
+      try { res.body?.cancel?.(); } catch {}
+    }).finally(() => clearTimeout(t));
   }))`;
 
   try {
     await Promise.race([
       chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        contextId,
         expression,
         awaitPromise: true,
         silent: true,
@@ -242,59 +502,162 @@ async function probeWebSocketOrigins(
         setTimeout(resolve, WS_PROBE_TIMEOUT_MS + 250);
       }),
     ]);
-    // Brief settle window so CDP Network.responseReceived events enqueue before detach.
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 150);
     });
   } catch {
     // Best-effort probe; ignore if page/CSP/debugger rejects evaluation.
+  } finally {
+    activeProbeContexts.delete(tabId);
   }
 }
 
-async function finishAudit(tabId: number): Promise<void> {
-  clearTabTimers(tabId);
-  const probeUrls = await beginAuditFinalization(tabId);
-  if (probeUrls === null) {
+async function finishAudit(
+  tabId: number,
+  expectedGeneration?: string,
+): Promise<void> {
+  await startupReady;
+
+  if (
+    expectedGeneration !== undefined &&
+    activeGenerations.get(tabId) !== expectedGeneration
+  ) {
     return;
   }
 
-  if (probeUrls.length > 0) {
-    await probeWebSocketOrigins(tabId, probeUrls);
+  let session = null;
+  let acquiredSession = false;
+
+  try {
+    const begin = await beginAuditFinalization(tabId, expectedGeneration);
+    if (begin === null) {
+      return;
+    }
+    acquiredSession = true;
+    clearTabTimers(tabId, begin.generation);
+
+    if (begin.probeUrls.length > 0) {
+      await probeWebSocketOrigins(tabId, begin.probeUrls);
+    }
+
+    session = await consumeAuditSession(tabId, begin.generation);
+  } finally {
+    activeProbeContexts.delete(tabId);
+    // Only the finalizer that acquired session ownership may detach the debugger.
+    if (acquiredSession) {
+      rootFrameIds.delete(tabId);
+      await safeDetach(tabId);
+    }
   }
 
-  const session = await consumeAuditSession(tabId);
   if (session === null) {
     return;
   }
-
-  await safeDetach(tabId);
-
-  let pageUrl = session.pageUrl;
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab.url) {
-      pageUrl = tab.url;
-    }
-  } catch {
-    // Tab may have closed right as audit finished; fall back to session.pageUrl.
+  if (activeGenerations.get(tabId) !== session.generation) {
+    return;
   }
 
-  const taggedEvents = applyWebSocketResourceType(
-    session.events,
-    session.wsProbes,
-    probeUrls,
+  let safePageUrl = session.pageUrl;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.url) {
+      return;
+    }
+    const sanitized = sanitizeNetworkUrl(tab.url);
+    if (sanitized === null) {
+      return;
+    }
+    safePageUrl = sanitized;
+  } catch {
+    // Tab was closed while finalizing; abort without recreating cleared state.
+    return;
+  }
+
+  applyWebSocketWeightToAggregates(
+    session.aggregates,
+    Object.keys(session.wsProbes),
   );
 
-  const staticResult = scoreConnections(taggedEvents, {
+  const staticResult = scoreAggregateState(session.aggregates, {
     tabId,
-    pageUrl,
+    pageUrl: safePageUrl,
     auditedAt: Date.now(),
   });
+  const truncated = session.aggregates.truncated || session.wsTruncated;
 
-  const finalResult = await maybeApplyDynamicScore(staticResult);
+  const aiController = new AbortController();
+  activeAiAborts.set(tabId, aiController);
+  pendingStaticAudits.set(tabId, {
+    generation: session.generation,
+    result: staticResult,
+    truncated,
+  });
 
-  await saveAuditResult(finalResult);
-  await updateBadge(finalResult);
+  let finalResult: AuditResult;
+  try {
+    finalResult = await maybeApplyDynamicScore(
+      staticResult,
+      aiController.signal,
+    );
+  } catch {
+    return;
+  } finally {
+    if (activeAiAborts.get(tabId) === aiController) {
+      activeAiAborts.delete(tabId);
+    }
+    if (pendingStaticAudits.get(tabId)?.generation === session.generation) {
+      pendingStaticAudits.delete(tabId);
+    }
+  }
+
+  await publishCompletedResult(tabId, session.generation, finalResult, truncated);
+}
+
+/**
+ * Stops an in-progress audit at any stage: if still capturing, finalizes capture early;
+ * if already awaiting OpenRouter scoring, aborts the cloud request and publishes the static score.
+ */
+async function stopAudit(tabId: number): Promise<void> {
+  await startupReady;
+
+  if (await hasActiveAuditSession(tabId)) {
+    await finishAudit(tabId);
+    return;
+  }
+
+  const pending = pendingStaticAudits.get(tabId);
+  if (pending && activeAiAborts.has(tabId)) {
+    cancelActiveAi(tabId);
+    const staticFallback: AuditResult = {
+      ...pending.result,
+      scoreMode: 'static',
+      scoreSummary: 'Stopped AI scoring; showing deterministic static score.',
+    };
+    await publishCompletedResult(
+      tabId,
+      pending.generation,
+      staticFallback,
+      pending.truncated,
+    );
+  }
+}
+
+function abortAllPendingAiWithStaticFallback(reason: string): void {
+  const pendingList = Array.from(pendingStaticAudits.entries());
+  for (const [tabId, pending] of pendingList) {
+    cancelActiveAi(tabId);
+    const fallback: AuditResult = {
+      ...pending.result,
+      scoreMode: 'static',
+      scoreSummary: reason,
+    };
+    void publishCompletedResult(
+      tabId,
+      pending.generation,
+      fallback,
+      pending.truncated,
+    ).catch(() => undefined);
+  }
 }
 
 async function handleChildTargetAttached(
@@ -314,6 +677,15 @@ async function handleChildTargetAttached(
         'Network.setCacheDisabled',
         { cacheDisabled: true },
       );
+      try {
+        await chrome.debugger.sendCommand(
+          childSession,
+          'Target.setAutoAttach',
+          AUTO_ATTACH_PARAMS,
+        );
+      } catch {
+        // Not all child targets (e.g., some workers) support recursive auto-attach.
+      }
     }
     if (target.targetType === 'iframe') {
       try {
@@ -325,11 +697,6 @@ async function handleChildTargetAttached(
       } catch {
         // Not all iframe targets support setBypassServiceWorker.
       }
-      await chrome.debugger.sendCommand(
-        childSession,
-        'Target.setAutoAttach',
-        AUTO_ATTACH_PARAMS,
-      );
     }
   } catch {
     // Child target may have navigated or closed before commands completed.
@@ -404,42 +771,140 @@ async function handleNetworkActivity(tabId: number): Promise<void> {
   }
 }
 
+function isTrustedExtensionSender(
+  sender: chrome.runtime.MessageSender,
+): boolean {
+  if (sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  if (sender.url && !sender.url.startsWith(chrome.runtime.getURL(''))) {
+    return false;
+  }
+  return true;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function trackSyntheticProbeRequest(
+  tabId: number,
+  params: unknown,
+  isChildSession: boolean,
+): void {
+  if (isChildSession || !isRecord(params)) {
+    return;
+  }
+  const probeCtx = activeProbeContexts.get(tabId);
+  if (!probeCtx) {
+    return;
+  }
+  const requestId = params['requestId'];
+  const type = params['type'];
+  const request = params['request'];
+  if (
+    typeof requestId !== 'string' ||
+    typeof type !== 'string' ||
+    type.toLowerCase() !== 'fetch' ||
+    !isRecord(request) ||
+    typeof request['url'] !== 'string'
+  ) {
+    return;
+  }
+  const sanitized = sanitizeNetworkUrl(request['url']);
+  if (sanitized !== null && probeCtx.urls.has(sanitized)) {
+    probeCtx.requestIds.add(requestId);
+  }
+}
+
+function consumeSyntheticProbeRequestId(
+  tabId: number,
+  params: unknown,
+  isChildSession: boolean,
+): boolean {
+  if (isChildSession || !isRecord(params)) {
+    return false;
+  }
+  const probeCtx = activeProbeContexts.get(tabId);
+  if (!probeCtx) {
+    return false;
+  }
+  const requestId = params['requestId'];
+  if (typeof requestId !== 'string') {
+    return false;
+  }
+  return probeCtx.requestIds.delete(requestId);
+}
+
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
   if (tabId === undefined) {
     return;
   }
 
+  const isChildSession = source.sessionId !== undefined;
+
   if (method === 'Target.attachedToTarget') {
     const target = parseTargetAttachedEvent(params);
     if (target !== null) {
-      void handleChildTargetAttached(tabId, target);
+      void handleChildTargetAttached(tabId, target).catch(() => undefined);
     }
     return;
   }
 
-  if (method === 'Page.loadEventFired' && source.sessionId === undefined) {
-    void handlePageLoaded(tabId);
+  if (method === 'Page.frameNavigated' && !isChildSession && isRecord(params)) {
+    const frame = params['frame'];
+    if (
+      isRecord(frame) &&
+      typeof frame['id'] === 'string' &&
+      frame['parentId'] === undefined
+    ) {
+      rootFrameIds.set(tabId, frame['id']);
+    }
+    return;
+  }
+
+  if (method === 'Page.loadEventFired' && !isChildSession) {
+    void handlePageLoaded(tabId).catch(() => undefined);
     return;
   }
 
   if (method === 'Network.webSocketCreated') {
-    void handleWebSocketCreated(tabId, params);
+    void handleWebSocketCreated(tabId, params).catch(() => undefined);
     return;
   }
 
+  if (method === 'Network.requestWillBeSent') {
+    trackSyntheticProbeRequest(tabId, params, isChildSession);
+    const redirectEvent = parseRedirectResponseEvent(params, {
+      isChildSession,
+      rootFrameId: rootFrameIds.get(tabId),
+    });
+    if (redirectEvent !== null) {
+      void handleNetworkResponse(tabId, redirectEvent).catch(() => undefined);
+      return;
+    }
+  }
+
   if (method === 'Network.responseReceived') {
+    const isWebSocketProbe = consumeSyntheticProbeRequestId(
+      tabId,
+      params,
+      isChildSession,
+    );
     const event = parseNetworkResponseEvent(params, {
-      isChildSession: source.sessionId !== undefined,
+      isChildSession,
+      rootFrameId: rootFrameIds.get(tabId),
+      isWebSocketProbe,
     });
     if (event !== null) {
-      void handleNetworkResponse(tabId, event);
+      void handleNetworkResponse(tabId, event).catch(() => undefined);
       return;
     }
   }
 
   if (isNetworkActivityMethod(method)) {
-    void handleNetworkActivity(tabId);
+    void handleNetworkActivity(tabId).catch(() => undefined);
   }
 });
 
@@ -449,40 +914,115 @@ chrome.debugger.onDetach.addListener((source, reason) => {
     return;
   }
 
-  clearTabTimers(tabId);
   void (async () => {
+    await startupReady;
     const session = await consumeAuditSession(tabId);
     if (session === null) {
-      // Expected detach initiated by finishAudit or error cleanup.
       return;
     }
 
+    clearTabTimers(tabId, session.generation);
+    activeProbeContexts.delete(tabId);
+    rootFrameIds.delete(tabId);
+
     if (reason === 'target_closed') {
+      if (activeGenerations.get(tabId) === session.generation) {
+        activeGenerations.delete(tabId);
+      }
       await clearTabAuditData(tabId);
       return;
     }
 
-    await persistError(tabId, session.pageUrl, formatDetachReason(reason));
-  })();
+    await persistError(
+      tabId,
+      session.pageUrl,
+      formatDetachReason(reason),
+      session.generation,
+    );
+    if (activeGenerations.get(tabId) === session.generation) {
+      activeGenerations.delete(tabId);
+    }
+  })().catch(() => undefined);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url && changeInfo.status !== 'loading') {
+    return;
+  }
+  const nextUrl = changeInfo.url;
+  const isLoading = changeInfo.status === 'loading';
+
+  void (async () => {
+    await startupReady;
+    if (await hasActiveAuditSession(tabId)) {
+      return;
+    }
+    const existing = await getStoredAuditResult(tabId);
+    if (!existing) {
+      return;
+    }
+
+    const originChanged =
+      nextUrl !== undefined &&
+      getFullUrlOrigin(existing.pageUrl) !== getFullUrlOrigin(nextUrl);
+    const fullNavigationReload =
+      isLoading && existing.status === 'complete';
+
+    if (originChanged || fullNavigationReload) {
+      activeGenerations.delete(tabId);
+      cancelActiveAi(tabId);
+      await clearTabAuditData(tabId);
+      await clearBadge(tabId);
+    }
+  })().catch(() => undefined);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  activeGenerations.delete(tabId);
   clearTabTimers(tabId);
+  cancelActiveAi(tabId);
+  activeProbeContexts.delete(tabId);
+  rootFrameIds.delete(tabId);
   void (async () => {
+    await startupReady;
     await safeDetach(tabId);
     await clearTabAuditData(tabId);
-  })();
+  })().catch(() => undefined);
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!isAuditMessage(message)) {
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local') {
+    return;
+  }
+  const change = changes[AI_CONFIG_STORAGE_KEY];
+  if (!change) {
+    return;
+  }
+  const next = isOpenRouterConfig(change.newValue) ? change.newValue : null;
+  if (!isOpenRouterActive(next)) {
+    abortAllPendingAiWithStaticFallback(
+      'OpenRouter AI was disabled; showing static score.',
+    );
+  }
+});
+
+chrome.permissions.onRemoved.addListener((permissions) => {
+  if (permissions.origins?.includes(OPENROUTER_ORIGIN_PATTERN)) {
+    abortAllPendingAiWithStaticFallback(
+      'OpenRouter host permission was revoked; showing static score.',
+    );
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!isTrustedExtensionSender(sender) || !isAuditMessage(message)) {
     return false;
   }
 
   const task =
     message.type === 'START_AUDIT'
       ? startAudit(message.tabId)
-      : finishAudit(message.tabId);
+      : stopAudit(message.tabId);
 
   void task
     .then(() => {

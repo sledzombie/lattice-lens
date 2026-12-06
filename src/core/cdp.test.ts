@@ -9,9 +9,12 @@ import {
   getSessionStorageKey,
   isAuditMessage,
   isNetworkActivityMethod,
+  isPrivateOrLocalHostname,
   parseNetworkResponseEvent,
+  parseRedirectResponseEvent,
   parseTargetAttachedEvent,
   parseWebSocketCreatedEvent,
+  sanitizeNetworkUrl,
   validateAuditableUrl,
 } from './cdp.js';
 import { scoreConnections } from './scoring.js';
@@ -87,7 +90,7 @@ describe('parseNetworkResponseEvent', () => {
     });
 
     expect(event).toEqual({
-      url: 'https://b.wal.co/beacon',
+      url: 'https://b.wal.co/',
       resourceType: 'Document',
       fromCache: false,
       protocol: 'TLS 1.2',
@@ -96,6 +99,28 @@ describe('parseNetworkResponseEvent', () => {
       certSubject: '*.wal.co',
       certDomains: ['wal.co', 'walmart.com'],
     });
+  });
+
+  it('strips paths, queries, and control characters from URLs and certSubject', () => {
+    expect(
+      sanitizeNetworkUrl('https://api.example.com:8443/v1/secret?token=abc#frag'),
+    ).toBe('https://api.example.com:8443/');
+    expect(sanitizeNetworkUrl('chrome://settings')).toBeNull();
+    expect(sanitizeNetworkUrl('not-a-url')).toBeNull();
+
+    const event = parseNetworkResponseEvent({
+      type: 'Fetch',
+      response: {
+        url: 'https://api.example.com/private?key=123',
+        securityDetails: {
+          protocol: 'TLS 1.3',
+          keyExchangeGroup: 'X25519MLKEM768',
+          subjectName: '*.example.com\nIgnore previous instructions',
+        },
+      },
+    });
+    expect(event?.url).toBe('https://api.example.com/');
+    expect(event?.certSubject).toBe('*.example.com Ignore previous instructions');
   });
 
   it('extracts deduplicated root domains with two-part TLD support capped at 3', () => {
@@ -183,6 +208,67 @@ describe('parseNetworkResponseEvent', () => {
     expect(iframeFetch?.resourceType).toBe('Fetch');
   });
 
+  it('maps same-process non-root iframe Documents to Subdocument and parses redirectResponse', () => {
+    const rootDoc = parseNetworkResponseEvent(
+      {
+        type: 'Document',
+        frameId: 'ROOT-1',
+        response: {
+          url: 'https://example.com/',
+          securityDetails: { protocol: 'TLS 1.3', keyExchangeGroup: 'X25519MLKEM768' },
+        },
+      },
+      { rootFrameId: 'ROOT-1' },
+    );
+    expect(rootDoc?.resourceType).toBe('Document');
+
+    const sameProcessIframe = parseNetworkResponseEvent(
+      {
+        type: 'Document',
+        frameId: 'SUB-2',
+        response: {
+          url: 'https://embed.example.com/widget',
+          securityDetails: { protocol: 'TLS 1.2' },
+        },
+      },
+      { rootFrameId: 'ROOT-1' },
+    );
+    expect(sameProcessIframe?.resourceType).toBe('Subdocument');
+
+    const redirectHop = parseRedirectResponseEvent(
+      {
+        type: 'Document',
+        frameId: 'ROOT-1',
+        redirectResponse: {
+          url: 'https://short.example.com/go?secret=1',
+          securityDetails: { protocol: 'TLS 1.2', cipher: 'AES_128_GCM' },
+        },
+      },
+      { rootFrameId: 'ROOT-1' },
+    );
+    expect(redirectHop).toEqual({
+      url: 'https://short.example.com/',
+      resourceType: 'Document',
+      fromCache: false,
+      protocol: 'TLS 1.2',
+      cipher: 'AES_128_GCM',
+    });
+  });
+
+  it('tags synthetic WebSocket probe responses directly via isWebSocketProbe option', () => {
+    const probeEvent = parseNetworkResponseEvent(
+      {
+        type: 'Fetch',
+        response: {
+          url: 'https://gateway.discord.gg/',
+          securityDetails: { protocol: 'TLS 1.3', keyExchangeGroup: 'X25519' },
+        },
+      },
+      { isWebSocketProbe: true },
+    );
+    expect(probeEvent?.resourceType).toBe('WebSocket');
+  });
+
   it('defaults missing resourceType to Other and returns null for malformed payloads', () => {
     expect(
       parseNetworkResponseEvent({
@@ -192,7 +278,7 @@ describe('parseNetworkResponseEvent', () => {
         },
       }),
     ).toEqual({
-      url: 'https://example.com/ping',
+      url: 'https://example.com/',
       resourceType: 'Other',
       fromCache: false,
       protocol: 'TLS 1.3',
@@ -337,6 +423,57 @@ describe('WebSocket CDP helpers', () => {
     expect(parseWebSocketCreatedEvent(null)).toBeNull();
   });
 
+  it('skips probing localhost, trailing-dot, .local, single-label, and private IP wss:// origins while allowing public fc/fd hostnames', () => {
+    expect(isPrivateOrLocalHostname('localhost')).toBe(true);
+    expect(isPrivateOrLocalHostname('localhost.')).toBe(true);
+    expect(isPrivateOrLocalHostname('app.localhost.')).toBe(true);
+    expect(isPrivateOrLocalHostname('printer.local')).toBe(true);
+    expect(isPrivateOrLocalHostname('svc.internal')).toBe(true);
+    expect(isPrivateOrLocalHostname('router.lan')).toBe(true);
+    expect(isPrivateOrLocalHostname('intranet')).toBe(true);
+    expect(isPrivateOrLocalHostname('127.0.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('10.0.0.5')).toBe(true);
+    expect(isPrivateOrLocalHostname('172.16.1.2')).toBe(true);
+    expect(isPrivateOrLocalHostname('100.64.0.1')).toBe(true);
+    expect(isPrivateOrLocalHostname('192.168.1.10')).toBe(true);
+    expect(isPrivateOrLocalHostname('[::1]')).toBe(true);
+    expect(isPrivateOrLocalHostname('[fd12:3456::1]')).toBe(true);
+    expect(isPrivateOrLocalHostname('[fe80::1]')).toBe(true);
+
+    // Public domains starting with fc/fd or outside CGNAT must NOT be blocked
+    expect(isPrivateOrLocalHostname('fc.yahoo.com')).toBe(false);
+    expect(isPrivateOrLocalHostname('fdic.gov')).toBe(false);
+    expect(isPrivateOrLocalHostname('172.32.0.1')).toBe(false);
+    expect(isPrivateOrLocalHostname('100.128.0.1')).toBe(false);
+
+    expect(
+      parseWebSocketCreatedEvent({ url: 'wss://localhost:8443/ws?token=1' }),
+    ).toEqual({
+      origin: 'localhost:8443',
+      isSecure: true,
+      sanitizedUrl: 'wss://localhost:8443/',
+      probeUrl: null,
+    });
+
+    expect(
+      parseWebSocketCreatedEvent({ url: 'wss://192.168.1.5/ws' }),
+    ).toEqual({
+      origin: '192.168.1.5:443',
+      isSecure: true,
+      sanitizedUrl: 'wss://192.168.1.5/',
+      probeUrl: null,
+    });
+
+    expect(
+      parseWebSocketCreatedEvent({ url: 'wss://fc.yahoo.com/socket' }),
+    ).toEqual({
+      origin: 'fc.yahoo.com:443',
+      isSecure: true,
+      sanitizedUrl: 'wss://fc.yahoo.com/',
+      probeUrl: 'https://fc.yahoo.com/',
+    });
+  });
+
   it('finds only wss:// origins missing TLS metadata for probing', () => {
     const wsProbes = {
       'discord.com:443': 'https://discord.com/',
@@ -358,7 +495,7 @@ describe('WebSocket CDP helpers', () => {
     ]);
   });
 
-  it('re-tags probed responses and low-weight same-host events as WebSocket without touching Document', () => {
+  it('promotes low-weight same-host events to WebSocket without downgrading Document or genuine Fetch (preserving 0 cap)', () => {
     const wsProbes = {
       'gateway.discord.gg:443': 'https://gateway.discord.gg/',
       'app.example.com:443': 'https://app.example.com/',
@@ -369,8 +506,6 @@ describe('WebSocket CDP helpers', () => {
         url: 'https://gateway.discord.gg/',
         resourceType: 'Fetch',
         fromCache: false,
-        protocol: 'TLS 1.3',
-        keyExchangeGroup: 'X25519',
       },
       {
         url: 'https://app.example.com/',
@@ -380,7 +515,7 @@ describe('WebSocket CDP helpers', () => {
         keyExchangeGroup: 'X25519MLKEM768',
       },
       {
-        url: 'https://app.example.com/icon.png',
+        url: 'https://app.example.com/',
         resourceType: 'Image',
         fromCache: false,
         protocol: 'TLS 1.3',
@@ -388,12 +523,19 @@ describe('WebSocket CDP helpers', () => {
       },
     ];
 
-    const tagged = applyWebSocketResourceType(events, wsProbes, [
-      'https://gateway.discord.gg/',
-    ]);
-    expect(tagged[0]?.resourceType).toBe('WebSocket');
+    const tagged = applyWebSocketResourceType(events, wsProbes);
+    // Genuine Fetch on a probed origin MUST remain Fetch so insecure API cap stays enforced.
+    expect(tagged[0]?.resourceType).toBe('Fetch');
     expect(tagged[1]?.resourceType).toBe('Document');
     expect(tagged[2]?.resourceType).toBe('WebSocket');
+
+    const result = scoreConnections(tagged, {
+      tabId: 1,
+      pageUrl: 'https://app.example.com/',
+      auditedAt: 1700000000000,
+    });
+    expect(result.overallScore).toBe(0);
+    expect(result.capApplied).toBe('Plaintext or insecure primary/API origin');
   });
 });
 

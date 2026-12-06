@@ -2,13 +2,10 @@
   "manifest_version": 3,
   "name": "Lattice Lens",
   "version": "0.1.0",
+  "minimum_chrome_version": "125",
   "description": "Audit the active tab's TLS/QUIC and WebSocket connections for post-quantum (ML-KEM) readiness.",
   "permissions": ["debugger", "storage", "activeTab"],
-  "optional_host_permissions": [
-    "https://*/*",
-    "http://localhost/*",
-    "http://127.0.0.1/*"
-  ],
+  "optional_host_permissions": ["https://openrouter.ai/*"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

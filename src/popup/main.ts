@@ -1,21 +1,12 @@
-import {
-  clearCloudAiConfig,
-  hasOriginPermission,
-  isCloudConfigActive,
-  loadCloudAiConfig,
-  requestOriginPermission,
-  runCloudChatTurn,
-  saveCloudAiConfig,
-} from '../background/ai.js';
 import { getAuditStorageKey } from '../core/cdp.js';
 import {
-  SCORING_RULES_SECTIONS,
   buildOriginQuestion,
-  buildStarterQuestions,
+  clampChatMessage,
   getChatStorageKey,
   isTabChatState,
+  trimStoredChatHistory,
 } from '../core/chat.js';
-import type { ChatMessage, TabChatState } from '../core/chat.js';
+import type { ChatMessage } from '../core/chat.js';
 import {
   formatCryptoSummary,
   formatDisplayHost,
@@ -27,20 +18,36 @@ import {
   summarizeOrigins,
 } from '../core/format.js';
 import {
-  CLOUD_PRESETS,
+  AI_CONFIG_STORAGE_KEY,
+  OPENROUTER_ORIGIN_PATTERN,
   formatOriginAttributionLabel,
+  isOpenRouterConfig,
   lookupOriginAttribution,
-  normalizeBackendBaseUrl,
 } from '../core/risk.js';
-import type { AiApiFormat, CloudAiConfig } from '../core/risk.js';
+import type { OpenRouterConfig } from '../core/risk.js';
 import type {
   AuditMessage,
   AuditResult,
   OriginAttribution,
   OriginScore,
 } from '../core/types.js';
+import {
+  hasOpenRouterPermission,
+  isOpenRouterActive,
+  loadOpenRouterConfig,
+  runOpenRouterChatTurn,
+} from '../shared/openrouter.js';
+import { buildChatPanel, persistTabChat } from './chatView.js';
+import { el } from './dom.js';
+import { renderRulesPanel } from './rulesView.js';
+import { renderSettingsPanel } from './settingsView.js';
 
 type CompleteTab = 'origins' | 'chat';
+
+interface BackgroundAck {
+  ok?: boolean;
+  error?: string;
+}
 
 const contentEl = document.getElementById('content');
 const hostLabelEl = document.getElementById('host-label');
@@ -52,7 +59,8 @@ const settingsPanelEl = document.getElementById('ai-settings-panel');
 
 let activeTabId: number | null = null;
 let activeTabUrl = '';
-let cloudConfig: CloudAiConfig | null = null;
+let openRouterConfig: OpenRouterConfig | null = null;
+let openRouterPermitted = false;
 let rulesOpen = false;
 let settingsOpen = false;
 let currentAudit: AuditResult | null = null;
@@ -62,21 +70,11 @@ let chatDraft = '';
 let focusChatInputOnRender = false;
 let chatPending = false;
 let chatError = '';
+let chatRevision = 0;
 let activeChatAbort: AbortController | null = null;
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text !== undefined) {
-    node.textContent = text;
-  }
-  return node;
+function isAiEffectivelyActive(): boolean {
+  return isOpenRouterActive(openRouterConfig) && openRouterPermitted;
 }
 
 function cancelPendingChat(): void {
@@ -91,8 +89,9 @@ function updateAiIndicator(): void {
   if (!aiStatusDotEl) {
     return;
   }
-  const active = isCloudConfigActive(cloudConfig);
-  aiStatusDotEl.className = active ? 'ai-dot ai-dot--active' : 'ai-dot';
+  aiStatusDotEl.className = isAiEffectivelyActive()
+    ? 'ai-dot ai-dot--active'
+    : 'ai-dot';
 }
 
 function setHostLabel(pageUrl: string): void {
@@ -112,7 +111,15 @@ async function sendAuditMessage(
     triggerBtn.disabled = true;
   }
   try {
-    await chrome.runtime.sendMessage(message);
+    const response: unknown = await chrome.runtime.sendMessage(message);
+    if (
+      typeof response === 'object' &&
+      response !== null &&
+      (response as BackgroundAck).ok === false
+    ) {
+      const ackError = (response as BackgroundAck).error;
+      renderError(ackError || 'Background audit command failed.');
+    }
   } catch (error) {
     const msg =
       error instanceof Error && error.message
@@ -120,155 +127,6 @@ async function sendAuditMessage(
         : 'Could not communicate with the background service worker.';
     renderError(msg);
   }
-}
-
-async function persistChatMessages(
-  tabId: number,
-  auditedAt: number,
-  messages: ChatMessage[],
-): Promise<void> {
-  const key = getChatStorageKey(tabId);
-  const state: TabChatState = { auditedAt, messages };
-  await chrome.storage.session.set({ [key]: state });
-}
-
-async function loadChatMessagesForAudit(result: AuditResult): Promise<void> {
-  const key = getChatStorageKey(result.tabId);
-  const stored = await chrome.storage.session.get(key);
-  const candidate = stored[key];
-
-  if (!currentAudit || currentAudit.auditedAt !== result.auditedAt) {
-    return;
-  }
-
-  if (isTabChatState(candidate) && candidate.auditedAt === result.auditedAt) {
-    chatMessages = [...candidate.messages];
-    if (activeCompleteTab === 'chat') {
-      drawCompleteView(currentAudit);
-    }
-  }
-}
-
-function prefillChatForOrigin(origin: OriginScore): void {
-  if (!currentAudit || !isCloudConfigActive(cloudConfig)) {
-    return;
-  }
-  chatDraft = buildOriginQuestion(origin);
-  activeCompleteTab = 'chat';
-  focusChatInputOnRender = true;
-  drawCompleteView(currentAudit);
-}
-
-async function submitChatQuestion(question: string): Promise<void> {
-  const trimmed = question.trim();
-  if (
-    !trimmed ||
-    chatPending ||
-    !currentAudit ||
-    !isCloudConfigActive(cloudConfig)
-  ) {
-    return;
-  }
-
-  const auditSnapshot = currentAudit;
-  const configSnapshot = cloudConfig;
-
-  cancelPendingChat();
-  chatError = '';
-  chatDraft = '';
-  chatMessages = [...chatMessages, { role: 'user', content: trimmed }];
-  chatPending = true;
-  activeCompleteTab = 'chat';
-  drawCompleteView(auditSnapshot);
-
-  await persistChatMessages(
-    auditSnapshot.tabId,
-    auditSnapshot.auditedAt,
-    chatMessages,
-  );
-
-  const controller = new AbortController();
-  activeChatAbort = controller;
-
-  try {
-    const reply = await runCloudChatTurn(
-      auditSnapshot,
-      chatMessages,
-      configSnapshot,
-      controller.signal,
-    );
-
-    if (
-      controller.signal.aborted ||
-      !currentAudit ||
-      currentAudit.auditedAt !== auditSnapshot.auditedAt
-    ) {
-      return;
-    }
-
-    chatMessages = [...chatMessages, { role: 'assistant', content: reply }];
-    chatPending = false;
-    await persistChatMessages(
-      auditSnapshot.tabId,
-      auditSnapshot.auditedAt,
-      chatMessages,
-    );
-    drawCompleteView(auditSnapshot);
-  } catch (error) {
-    if (
-      controller.signal.aborted ||
-      !currentAudit ||
-      currentAudit.auditedAt !== auditSnapshot.auditedAt
-    ) {
-      return;
-    }
-    chatPending = false;
-    chatError =
-      error instanceof Error && error.message.trim().length > 0
-        ? error.message.trim()
-        : 'Could not reach the configured model.';
-    drawCompleteView(auditSnapshot);
-  } finally {
-    if (activeChatAbort === controller) {
-      activeChatAbort = null;
-    }
-  }
-}
-
-function renderRulesPanel(): void {
-  if (!rulesPanelEl) {
-    return;
-  }
-  rulesPanelEl.replaceChildren();
-
-  const header = el('div', 'rules-header');
-  header.append(el('h2', 'rules-title', 'How Scoring Works'));
-  const closeBtn = el('button', 'btn btn-secondary btn-compact', 'Close');
-  closeBtn.type = 'button';
-  closeBtn.addEventListener('click', () => {
-    setRulesOpen(false);
-  });
-  header.append(closeBtn);
-
-  const body = el('div', 'rules-body');
-  for (const section of SCORING_RULES_SECTIONS) {
-    const block = el('div');
-    block.append(el('h3', 'rules-section-title', section.title));
-    const list = el('ul', 'rules-list');
-    for (const item of section.items) {
-      list.append(el('li', undefined, item));
-    }
-    block.append(list);
-    body.append(block);
-  }
-
-  const footnote = el(
-    'p',
-    'rules-footnote',
-    'These exact rules are also sent as system context to the AI backend.',
-  );
-
-  rulesPanelEl.append(header, body, footnote);
 }
 
 function setRulesOpen(open: boolean): void {
@@ -284,7 +142,7 @@ function setRulesOpen(open: boolean): void {
   }
   rulesPanelEl.hidden = !open;
   if (open) {
-    renderRulesPanel();
+    renderRulesPanel(rulesPanelEl, () => setRulesOpen(false));
   }
 }
 
@@ -301,213 +159,167 @@ function setSettingsOpen(open: boolean): void {
   }
   settingsPanelEl.hidden = !open;
   if (open) {
-    renderSettingsPanel();
-  }
-}
-
-function renderSettingsPanel(errorText?: string): void {
-  if (!settingsPanelEl) {
-    return;
-  }
-  settingsPanelEl.replaceChildren();
-
-  const defaultPreset = CLOUD_PRESETS[0];
-  const initial: CloudAiConfig = cloudConfig ?? {
-    enabled: true,
-    apiFormat: defaultPreset?.apiFormat ?? 'openai',
-    baseUrl: defaultPreset?.baseUrl ?? 'https://api.openai.com/v1',
-    model: defaultPreset?.defaultModel ?? 'gemini-flash-latest',
-    apiKey: '',
-  };
-
-  const form = el('form', 'settings-form');
-
-  const header = el('div', 'settings-header');
-  header.append(el('h2', 'settings-title', 'Dynamic Scoring (Cloud AI)'));
-
-  const toggleLabel = el('label', 'toggle-label');
-  const enabledInput = el('input');
-  enabledInput.type = 'checkbox';
-  enabledInput.checked = initial.enabled;
-  toggleLabel.append(enabledInput, document.createTextNode('Enabled'));
-  header.append(toggleLabel);
-
-  const presetRow = el('div', 'preset-row');
-
-  const formatGroup = el('div', 'field-group');
-  formatGroup.append(el('label', 'field-label', 'API Format'));
-  const formatSelect = el('select', 'field-input');
-  const openAiOpt = el(
-    'option',
-    undefined,
-    'OpenAI-compatible (/chat/completions)',
-  );
-  openAiOpt.value = 'openai';
-  const anthropicOpt = el('option', undefined, 'Anthropic (/messages)');
-  anthropicOpt.value = 'anthropic';
-  formatSelect.append(openAiOpt, anthropicOpt);
-  formatSelect.value = initial.apiFormat;
-  formatGroup.append(formatSelect);
-
-  const urlGroup = el('div', 'field-group');
-  urlGroup.append(el('label', 'field-label', 'Base URL'));
-  const urlInput = el('input', 'field-input');
-  urlInput.type = 'url';
-  urlInput.placeholder = 'https://api.openai.com/v1';
-  urlInput.value = initial.baseUrl;
-  urlGroup.append(urlInput);
-
-  const modelGroup = el('div', 'field-group');
-  modelGroup.append(el('label', 'field-label', 'Model'));
-  const modelInput = el('input', 'field-input');
-  modelInput.type = 'text';
-  modelInput.placeholder = 'gemini-flash-latest';
-  modelInput.value = initial.model;
-  modelGroup.append(modelInput);
-
-  const keyGroup = el('div', 'field-group');
-  keyGroup.append(el('label', 'field-label', 'API Key'));
-  const keyInput = el('input', 'field-input');
-  keyInput.type = 'password';
-  keyInput.placeholder = defaultPreset?.keyPlaceholder ?? 'API key';
-  keyInput.autocomplete = 'off';
-  keyInput.value = initial.apiKey;
-  keyGroup.append(keyInput);
-
-  for (const preset of CLOUD_PRESETS) {
-    const presetBtn = el('button', 'preset-btn', preset.label);
-    presetBtn.type = 'button';
-    presetBtn.addEventListener('click', () => {
-      formatSelect.value = preset.apiFormat;
-      urlInput.value = preset.baseUrl;
-      modelInput.value = preset.defaultModel;
-      keyInput.placeholder = preset.keyPlaceholder;
-      enabledInput.checked = true;
-    });
-    presetRow.append(presetBtn);
-  }
-
-  const errorEl = el('p', 'settings-error', errorText ?? '');
-  errorEl.hidden = !errorText;
-
-  const privacyNote = el(
-    'p',
-    'settings-note',
-    'Off = Static score. On = Dynamic score + Ask AI tab (sends hostnames & TLS metadata only).',
-  );
-
-  const actions = el('div', 'settings-actions');
-  const clearBtn = el('button', 'btn btn-secondary btn-compact', 'Clear');
-  clearBtn.type = 'button';
-  clearBtn.addEventListener('click', () => {
-    void (async () => {
-      await clearCloudAiConfig();
-      cloudConfig = null;
-      activeCompleteTab = 'origins';
-      updateAiIndicator();
-      setSettingsOpen(false);
-      if (currentAudit) {
-        drawCompleteView(currentAudit);
-      }
-    })();
-  });
-
-  const closeBtn = el('button', 'btn btn-secondary btn-compact', 'Cancel');
-  closeBtn.type = 'button';
-  closeBtn.addEventListener('click', () => {
-    setSettingsOpen(false);
-  });
-
-  const saveBtn = el('button', 'btn btn-primary btn-compact', 'Save');
-  saveBtn.type = 'submit';
-
-  actions.append(clearBtn, closeBtn, saveBtn);
-
-  form.append(
-    header,
-    presetRow,
-    formatGroup,
-    urlGroup,
-    modelGroup,
-    keyGroup,
-    errorEl,
-    privacyNote,
-    actions,
-  );
-
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    void (async () => {
-      const enabled = enabledInput.checked;
-      const apiFormat: AiApiFormat =
-        formatSelect.value === 'anthropic' ? 'anthropic' : 'openai';
-      const model = modelInput.value.trim();
-      const apiKey = keyInput.value.trim();
-
-      if (!enabled) {
-        const disabledConfig: CloudAiConfig = {
-          enabled: false,
-          apiFormat,
-          baseUrl: urlInput.value.trim(),
-          model,
-          apiKey,
-        };
-        await saveCloudAiConfig(disabledConfig);
-        cloudConfig = disabledConfig;
-        activeCompleteTab = 'origins';
+    renderSettingsPanel(settingsPanelEl, {
+      getConfig: () => openRouterConfig,
+      hasPermission: () => openRouterPermitted,
+      onConfigChanged: (next, permitted) => {
+        openRouterConfig = next;
+        openRouterPermitted = permitted;
         updateAiIndicator();
-        setSettingsOpen(false);
+        if (!isAiEffectivelyActive()) {
+          cancelPendingChat();
+          activeCompleteTab = 'origins';
+        }
         if (currentAudit) {
           drawCompleteView(currentAudit);
         }
-        return;
-      }
+      },
+      onClose: () => setSettingsOpen(false),
+    });
+  }
+}
 
-      const normalized = normalizeBackendBaseUrl(urlInput.value);
-      if ('error' in normalized) {
-        errorEl.textContent = normalized.error;
-        errorEl.hidden = false;
-        return;
-      }
+async function loadChatMessagesForAudit(
+  result: AuditResult,
+  expectedRevision: number,
+): Promise<void> {
+  try {
+    const key = getChatStorageKey(result.tabId);
+    const stored = await chrome.storage.session.get(key);
+    const candidate = stored[key];
 
-      if (!model) {
-        errorEl.textContent = 'Enter a model name (e.g., gemini-flash-latest).';
-        errorEl.hidden = false;
-        return;
-      }
+    if (
+      chatRevision !== expectedRevision ||
+      !currentAudit ||
+      currentAudit.auditedAt !== result.auditedAt
+    ) {
+      return;
+    }
 
-      const nextConfig: CloudAiConfig = {
-        enabled: true,
-        apiFormat,
-        baseUrl: normalized.baseUrl,
-        model,
-        apiKey,
-      };
-
-      // Persist before requesting permission because Chrome may close the popup
-      // when displaying the native host-permission dialog on macOS.
-      await saveCloudAiConfig(nextConfig);
-      cloudConfig = nextConfig;
-      updateAiIndicator();
-
-      const alreadyGranted = await hasOriginPermission(normalized.originPattern);
-      if (!alreadyGranted) {
-        const granted = await requestOriginPermission(normalized.originPattern);
-        if (!granted) {
-          errorEl.textContent = `Host permission was denied for ${normalized.originPattern}.`;
-          errorEl.hidden = false;
-          return;
-        }
-      }
-
-      setSettingsOpen(false);
-      if (currentAudit) {
+    if (isTabChatState(candidate) && candidate.auditedAt === result.auditedAt) {
+      chatMessages = trimStoredChatHistory(candidate.messages);
+      if (activeCompleteTab === 'chat') {
         drawCompleteView(currentAudit);
       }
-    })();
-  });
+    }
+  } catch {
+    // Ignore storage read errors when hydrating optional chat history.
+  }
+}
 
-  settingsPanelEl.append(form);
+function prefillChatForOrigin(origin: OriginScore): void {
+  if (!currentAudit || !isAiEffectivelyActive()) {
+    return;
+  }
+  chatDraft = buildOriginQuestion(origin);
+  activeCompleteTab = 'chat';
+  focusChatInputOnRender = true;
+  drawCompleteView(currentAudit);
+}
+
+async function submitChatQuestion(question: string): Promise<void> {
+  const trimmed = clampChatMessage(question);
+  if (
+    !trimmed ||
+    chatPending ||
+    !currentAudit ||
+    !isOpenRouterActive(openRouterConfig) ||
+    !openRouterPermitted
+  ) {
+    return;
+  }
+
+  const auditSnapshot = currentAudit;
+  const configSnapshot = openRouterConfig;
+
+  cancelPendingChat();
+  chatRevision += 1;
+  const turnRevision = chatRevision;
+
+  chatError = '';
+  chatDraft = '';
+  chatMessages = trimStoredChatHistory([
+    ...chatMessages,
+    { role: 'user', content: trimmed },
+  ]);
+  chatPending = true;
+  activeCompleteTab = 'chat';
+  drawCompleteView(auditSnapshot);
+
+  const controller = new AbortController();
+  activeChatAbort = controller;
+
+  try {
+    await persistTabChat(
+      auditSnapshot.tabId,
+      auditSnapshot.auditedAt,
+      chatMessages,
+    ).catch(() => undefined);
+
+    if (
+      controller.signal.aborted ||
+      chatRevision !== turnRevision ||
+      !currentAudit ||
+      currentAudit.auditedAt !== auditSnapshot.auditedAt
+    ) {
+      return;
+    }
+
+    const reply = await runOpenRouterChatTurn(
+      auditSnapshot,
+      chatMessages,
+      configSnapshot,
+      controller.signal,
+    );
+
+    if (
+      controller.signal.aborted ||
+      chatRevision !== turnRevision ||
+      !currentAudit ||
+      currentAudit.auditedAt !== auditSnapshot.auditedAt
+    ) {
+      return;
+    }
+
+    chatMessages = trimStoredChatHistory([
+      ...chatMessages,
+      { role: 'assistant', content: reply },
+    ]);
+    chatPending = false;
+    await persistTabChat(
+      auditSnapshot.tabId,
+      auditSnapshot.auditedAt,
+      chatMessages,
+    ).catch(() => undefined);
+
+    if (
+      chatRevision !== turnRevision ||
+      !currentAudit ||
+      currentAudit.auditedAt !== auditSnapshot.auditedAt
+    ) {
+      return;
+    }
+    drawCompleteView(currentAudit);
+  } catch (error) {
+    if (
+      controller.signal.aborted ||
+      chatRevision !== turnRevision ||
+      !currentAudit ||
+      currentAudit.auditedAt !== auditSnapshot.auditedAt
+    ) {
+      return;
+    }
+    chatPending = false;
+    chatError =
+      error instanceof Error && error.message.trim().length > 0
+        ? error.message.trim()
+        : 'Could not reach OpenRouter.';
+    drawCompleteView(currentAudit);
+  } finally {
+    if (activeChatAbort === controller) {
+      activeChatAbort = null;
+    }
+  }
 }
 
 function renderIdle(): void {
@@ -517,6 +329,7 @@ function renderIdle(): void {
   cancelPendingChat();
   currentAudit = null;
   chatMessages = [];
+  chatDraft = '';
   chatError = '';
   activeCompleteTab = 'origins';
   setHostLabel(activeTabUrl);
@@ -548,6 +361,7 @@ function renderAuditing(pageUrl: string): void {
   cancelPendingChat();
   currentAudit = null;
   chatMessages = [];
+  chatDraft = '';
   chatError = '';
   activeCompleteTab = 'origins';
   setHostLabel(pageUrl || activeTabUrl);
@@ -562,7 +376,7 @@ function renderAuditing(pageUrl: string): void {
   const note = el(
     'p',
     'state-note',
-    isCloudConfigActive(cloudConfig)
+    isAiEffectivelyActive()
       ? 'Capturing TLS/QUIC connections and computing dynamic score…'
       : 'Finishes automatically after 3 seconds of network quiet (15s max).',
   );
@@ -589,6 +403,7 @@ function renderError(errorMessage: string, pageUrl?: string): void {
   cancelPendingChat();
   currentAudit = null;
   chatMessages = [];
+  chatDraft = '';
   chatError = '';
   activeCompleteTab = 'origins';
   setHostLabel(pageUrl || activeTabUrl);
@@ -707,138 +522,6 @@ function buildOriginRow(
   return li;
 }
 
-function buildChatPanel(result: AuditResult): HTMLElement {
-  const panel = el('div', 'chat-panel');
-  const messagesBox = el('div', 'chat-messages');
-
-  if (chatMessages.length === 0 && !chatPending) {
-    const empty = el('div', 'chat-empty');
-    if (chatDraft.trim().length > 0) {
-      empty.append(
-        el(
-          'p',
-          'chat-empty-note',
-          'Review or edit your question below and press Enter (or click Ask) to send.',
-        ),
-      );
-    } else {
-      empty.append(
-        el(
-          'p',
-          'chat-empty-note',
-          'Ask a question below, or click any row in Origins to ask about that host:',
-        ),
-      );
-      const starters = el('div', 'chat-starters');
-      for (const q of buildStarterQuestions(result)) {
-        const btn = el('button', 'chat-starter-btn', q);
-        btn.type = 'button';
-        btn.addEventListener('click', () => {
-          void submitChatQuestion(q);
-        });
-        starters.append(btn);
-      }
-      empty.append(starters);
-    }
-    messagesBox.append(empty);
-  } else {
-    for (const msg of chatMessages) {
-      messagesBox.append(
-        el('div', `chat-bubble chat-bubble--${msg.role}`, msg.content),
-      );
-    }
-    if (chatPending) {
-      messagesBox.append(
-        el(
-          'div',
-          'chat-bubble chat-bubble--assistant chat-bubble--thinking',
-          'Thinking…',
-        ),
-      );
-    }
-  }
-
-  panel.append(messagesBox);
-
-  const form = el('form', 'chat-form');
-  const input = el('textarea', 'chat-input');
-  input.rows = 2;
-  input.placeholder = 'Ask why an origin affected the score…';
-  input.value = chatDraft;
-  input.disabled = chatPending;
-
-  const autoResize = (): void => {
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(110, Math.max(44, input.scrollHeight))}px`;
-  };
-
-  input.addEventListener('input', () => {
-    chatDraft = input.value;
-    autoResize();
-  });
-
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      form.requestSubmit();
-    }
-  });
-
-  if (chatError) {
-    panel.append(el('p', 'chat-error', chatError));
-  }
-
-  const sendBtn = el('button', 'btn btn-primary btn-compact', 'Ask');
-  sendBtn.type = 'submit';
-  sendBtn.disabled = chatPending;
-
-  form.append(input, sendBtn);
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const q = input.value.trim();
-    if (q) {
-      input.value = '';
-      chatDraft = '';
-      void submitChatQuestion(q);
-    }
-  });
-
-  panel.append(form);
-
-  const footer = el('div', 'chat-footer');
-  const modelName = isCloudConfigActive(cloudConfig)
-    ? cloudConfig.model
-    : 'Cloud AI';
-  footer.append(el('span', undefined, `Grounded in audit data · ${modelName}`));
-
-  if (chatMessages.length > 0 && !chatPending) {
-    const clearBtn = el('button', 'chat-clear-btn', 'Clear chat');
-    clearBtn.type = 'button';
-    clearBtn.addEventListener('click', () => {
-      chatMessages = [];
-      chatDraft = '';
-      chatError = '';
-      void chrome.storage.session.remove(getChatStorageKey(result.tabId));
-      drawCompleteView(result);
-    });
-    footer.append(clearBtn);
-  }
-
-  panel.append(footer);
-
-  requestAnimationFrame(() => {
-    messagesBox.scrollTop = messagesBox.scrollHeight;
-    autoResize();
-    if (focusChatInputOnRender && !input.disabled) {
-      focusChatInputOnRender = false;
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-    }
-  });
-
-  return panel;
-}
-
 function drawCompleteView(result: AuditResult): void {
   if (!contentEl) {
     return;
@@ -847,7 +530,7 @@ function drawCompleteView(result: AuditResult): void {
   contentEl.replaceChildren();
 
   const isDynamic = result.scoreMode === 'dynamic';
-  const aiEnabled = isCloudConfigActive(cloudConfig);
+  const aiEnabled = isAiEffectivelyActive();
   if (!aiEnabled) {
     activeCompleteTab = 'origins';
   }
@@ -960,7 +643,40 @@ function drawCompleteView(result: AuditResult): void {
   }
 
   if (aiEnabled && activeCompleteTab === 'chat' && sortedOrigins.length > 0) {
-    contentEl.append(buildChatPanel(result));
+    contentEl.append(
+      buildChatPanel(
+        result,
+        {
+          messages: chatMessages,
+          draft: chatDraft,
+          pending: chatPending,
+          error: chatError,
+          shouldFocusInput: focusChatInputOnRender,
+          config: openRouterConfig,
+        },
+        {
+          onDraftChange: (draft) => {
+            chatDraft = draft;
+          },
+          onFocusedInput: () => {
+            focusChatInputOnRender = false;
+          },
+          onSubmitQuestion: (q) => {
+            void submitChatQuestion(q);
+          },
+          onClearChat: () => {
+            chatRevision += 1;
+            chatMessages = [];
+            chatDraft = '';
+            chatError = '';
+            void chrome.storage.session
+              .remove(getChatStorageKey(result.tabId))
+              .catch(() => undefined);
+            drawCompleteView(result);
+          },
+        },
+      ),
+    );
     return;
   }
 
@@ -999,13 +715,15 @@ function renderComplete(result: AuditResult): void {
 
   if (isNewAudit) {
     cancelPendingChat();
+    chatRevision += 1;
+    const hydrationRevision = chatRevision;
     currentAudit = result;
     chatMessages = [];
     chatDraft = '';
     chatError = '';
     activeCompleteTab = 'origins';
     drawCompleteView(result);
-    void loadChatMessagesForAudit(result);
+    void loadChatMessagesForAudit(result, hydrationRevision);
   } else {
     currentAudit = result;
     drawCompleteView(result);
@@ -1034,6 +752,17 @@ function renderAuditResult(result: AuditResult | null): void {
   }
 }
 
+function handleExternalConfigOrPermissionChange(): void {
+  updateAiIndicator();
+  if (!isAiEffectivelyActive()) {
+    cancelPendingChat();
+    activeCompleteTab = 'origins';
+  }
+  if (currentAudit) {
+    drawCompleteView(currentAudit);
+  }
+}
+
 async function init(): Promise<void> {
   rulesBtnEl?.addEventListener('click', () => {
     setRulesOpen(!rulesOpen);
@@ -1043,14 +772,51 @@ async function init(): Promise<void> {
     setSettingsOpen(!settingsOpen);
   });
 
-  cloudConfig = await loadCloudAiConfig();
-  updateAiIndicator();
+  // Subscribe to config, permission, and session updates BEFORE initial reads
+  // so no updates are missed during startup hydration.
+  let activeStorageKey: string | null = null;
+  let receivedLiveAuditEvent = false;
 
-  const [tab] = await chrome.tabs.query({
-    active: true,
-    currentWindow: true,
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    const configChange = changes[AI_CONFIG_STORAGE_KEY];
+    if (areaName === 'local' && configChange) {
+      const next = configChange.newValue;
+      openRouterConfig = isOpenRouterConfig(next) ? next : null;
+      handleExternalConfigOrPermissionChange();
+      return;
+    }
+    const auditChange = activeStorageKey ? changes[activeStorageKey] : undefined;
+    if (areaName === 'session' && auditChange) {
+      receivedLiveAuditEvent = true;
+      const next = auditChange.newValue;
+      renderAuditResult(isAuditResult(next) ? next : null);
+    }
   });
 
+  chrome.permissions.onAdded.addListener((permissions) => {
+    if (permissions.origins?.includes(OPENROUTER_ORIGIN_PATTERN)) {
+      openRouterPermitted = true;
+      handleExternalConfigOrPermissionChange();
+    }
+  });
+
+  chrome.permissions.onRemoved.addListener((permissions) => {
+    if (permissions.origins?.includes(OPENROUTER_ORIGIN_PATTERN)) {
+      openRouterPermitted = false;
+      handleExternalConfigOrPermissionChange();
+    }
+  });
+
+  const [loadedConfig, permitted, tabs] = await Promise.all([
+    loadOpenRouterConfig(),
+    hasOpenRouterPermission(),
+    chrome.tabs.query({ active: true, currentWindow: true }),
+  ]);
+  openRouterConfig = loadedConfig;
+  openRouterPermitted = permitted;
+  updateAiIndicator();
+
+  const tab = tabs[0];
   if (!tab || tab.id === undefined) {
     renderError('No active tab found.');
     return;
@@ -1058,23 +824,13 @@ async function init(): Promise<void> {
 
   activeTabId = tab.id;
   activeTabUrl = tab.url ?? '';
-  const storageKey = getAuditStorageKey(activeTabId);
+  activeStorageKey = getAuditStorageKey(activeTabId);
 
-  const stored = await chrome.storage.session.get(storageKey);
-  const initial = stored[storageKey];
-  renderAuditResult(isAuditResult(initial) ? initial : null);
-
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'session') {
-      return;
-    }
-    const change = changes[storageKey];
-    if (!change) {
-      return;
-    }
-    const next = change.newValue;
-    renderAuditResult(isAuditResult(next) ? next : null);
-  });
+  const stored = await chrome.storage.session.get(activeStorageKey);
+  if (!receivedLiveAuditEvent) {
+    const initial = stored[activeStorageKey];
+    renderAuditResult(isAuditResult(initial) ? initial : null);
+  }
 }
 
 void init();

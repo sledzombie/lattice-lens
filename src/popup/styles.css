@@ -222,6 +222,111 @@ body {
   gap: 3px;
 }
 
+.model-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.model-catalog-status {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.model-refresh-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 10.5px;
+  color: var(--primary);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.combobox {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.combobox-input {
+  width: 100%;
+  padding-right: 26px;
+}
+
+.combobox-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.combobox-toggle:hover {
+  background: #f1f5f9;
+  color: var(--text);
+}
+
+.combobox-list {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  right: 0;
+  z-index: 20;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  max-height: 170px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.12);
+}
+
+.combobox-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px 9px;
+  cursor: pointer;
+}
+
+.combobox-option:hover,
+.combobox-option--active {
+  background: #f1f5f9;
+}
+
+.combobox-option-id {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.combobox-option-name {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.combobox-empty {
+  padding: 7px 9px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .field-label {
   font-size: 11px;
   font-weight: 600;
@@ -822,6 +927,19 @@ body {
   background: #ffffff;
   color: var(--text);
   border: 1px solid var(--border);
+}
+
+.chat-strong {
+  font-weight: 600;
+}
+
+.chat-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  background: #f1f5f9;
+  color: #0f172a;
+  padding: 0 4px;
+  border-radius: 3px;
 }
 
 .chat-bubble--thinking {

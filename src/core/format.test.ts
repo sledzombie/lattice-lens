@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatCloudHost,
   formatCryptoSummary,
   formatDisplayHost,
   formatDisplayOrigin,
@@ -196,6 +197,19 @@ describe('formatDisplayHost', () => {
   });
 });
 
+describe('formatCloudHost', () => {
+  it('fails closed to unknown-host for non-http(s) and invalid URLs', () => {
+    expect(formatCloudHost('https://WWW.Amazon.com/dp/B000?token=secret')).toBe(
+      'www.amazon.com',
+    );
+    expect(formatCloudHost('http://localhost:8080/test')).toBe('localhost:8080');
+    expect(formatCloudHost('chrome://extensions')).toBe('unknown-host');
+    expect(formatCloudHost('about:blank')).toBe('unknown-host');
+    expect(formatCloudHost('not-a-url/secret-token')).toBe('unknown-host');
+    expect(formatCloudHost('')).toBe('unknown-host');
+  });
+});
+
 describe('isAuditResult', () => {
   it('validates well-formed AuditResult objects and rejects invalid values', () => {
     expect(
@@ -206,11 +220,67 @@ describe('isAuditResult', () => {
         status: 'complete',
         overallScore: 100,
         statusColor: 'green',
-        origins: [],
+        origins: [
+          {
+            origin: 'example.com:443',
+            tier: 'pqc_ready',
+            baseScore: 100,
+            weight: 3,
+            protocol: 'TLS 1.3',
+            keyExchangeGroup: 'X25519MLKEM768',
+            cipher: 'AES_128_GCM',
+            requestCount: 1,
+          },
+        ],
       }),
     ).toBe(true);
 
     expect(isAuditResult(null)).toBe(false);
     expect(isAuditResult({ status: 'unknown' })).toBe(false);
+    expect(
+      isAuditResult({
+        tabId: 1,
+        pageUrl: 'https://example.com/',
+        auditedAt: Number.NaN,
+        status: 'complete',
+        overallScore: 100,
+        statusColor: 'green',
+        origins: [],
+      }),
+    ).toBe(false);
+    expect(
+      isAuditResult({
+        tabId: 1,
+        pageUrl: 'https://example.com/',
+        auditedAt: 1700000000000,
+        status: 'complete',
+        overallScore: 100,
+        statusColor: 'green',
+        origins: [{ origin: 'broken' }],
+      }),
+    ).toBe(false);
+    expect(
+      isAuditResult({
+        tabId: 1,
+        pageUrl: 'https://example.com/',
+        auditedAt: 1700000000000,
+        status: 'complete',
+        overallScore: 150,
+        statusColor: 'green',
+        origins: [],
+      }),
+    ).toBe(false);
+    expect(
+      isAuditResult({
+        tabId: 1,
+        pageUrl: 'https://example.com/',
+        auditedAt: 1700000000000,
+        status: 'complete',
+        overallScore: 80,
+        statusColor: 'green',
+        scoreMode: 'bogus',
+        origins: [],
+      }),
+    ).toBe(false);
   });
 });

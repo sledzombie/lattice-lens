@@ -18,6 +18,13 @@ export interface OriginCryptoDisplay {
 
 const VALID_STATUSES = new Set(['idle', 'auditing', 'complete', 'error']);
 const VALID_COLORS = new Set(['green', 'yellow', 'red']);
+const VALID_TIERS = new Set([
+  'pqc_ready',
+  'classical_modern',
+  'legacy',
+  'insecure',
+]);
+const VALID_SCORE_MODES = new Set(['static', 'dynamic']);
 
 export function formatStatusPill(
   statusColor: StatusColor,
@@ -125,20 +132,97 @@ export function formatDisplayHost(pageUrl: string): string {
   }
 }
 
+/**
+ * Fail-closed hostname extractor for outbound cloud prompts.
+ * Never returns raw unparsed strings, paths, or hostless URLs.
+ */
+export function formatCloudHost(pageUrl: string): string {
+  try {
+    const parsed = new URL(pageUrl);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname
+    ) {
+      return 'unknown-host';
+    }
+    return parsed.port
+      ? `${parsed.hostname.toLowerCase()}:${parsed.port}`
+      : parsed.hostname.toLowerCase();
+  } catch {
+    return 'unknown-host';
+  }
+}
+
+function isOriginScoreLike(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const o = value as Record<string, unknown>;
+  return (
+    typeof o['origin'] === 'string' &&
+    typeof o['tier'] === 'string' &&
+    VALID_TIERS.has(o['tier']) &&
+    typeof o['baseScore'] === 'number' &&
+    Number.isFinite(o['baseScore']) &&
+    o['baseScore'] >= 0 &&
+    o['baseScore'] <= 100 &&
+    typeof o['weight'] === 'number' &&
+    Number.isFinite(o['weight']) &&
+    o['weight'] >= 1 &&
+    typeof o['protocol'] === 'string' &&
+    typeof o['keyExchangeGroup'] === 'string' &&
+    typeof o['cipher'] === 'string' &&
+    typeof o['requestCount'] === 'number' &&
+    Number.isFinite(o['requestCount']) &&
+    o['requestCount'] >= 1
+  );
+}
+
 export function isAuditResult(value: unknown): value is AuditResult {
-  if (typeof value !== 'object' || value === null) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
   const obj = value as Record<string, unknown>;
+  if (
+    obj['scoreMode'] !== undefined &&
+    (typeof obj['scoreMode'] !== 'string' ||
+      !VALID_SCORE_MODES.has(obj['scoreMode']))
+  ) {
+    return false;
+  }
+  if (
+    obj['scoreSummary'] !== undefined &&
+    typeof obj['scoreSummary'] !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    obj['capApplied'] !== undefined &&
+    typeof obj['capApplied'] !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    obj['errorMessage'] !== undefined &&
+    typeof obj['errorMessage'] !== 'string'
+  ) {
+    return false;
+  }
   return (
     typeof obj['tabId'] === 'number' &&
+    Number.isInteger(obj['tabId']) &&
     typeof obj['pageUrl'] === 'string' &&
     typeof obj['auditedAt'] === 'number' &&
+    Number.isFinite(obj['auditedAt']) &&
     typeof obj['status'] === 'string' &&
     VALID_STATUSES.has(obj['status']) &&
     typeof obj['overallScore'] === 'number' &&
+    Number.isFinite(obj['overallScore']) &&
+    obj['overallScore'] >= 0 &&
+    obj['overallScore'] <= 100 &&
     typeof obj['statusColor'] === 'string' &&
     VALID_COLORS.has(obj['statusColor']) &&
-    Array.isArray(obj['origins'])
+    Array.isArray(obj['origins']) &&
+    obj['origins'].every(isOriginScoreLike)
   );
 }

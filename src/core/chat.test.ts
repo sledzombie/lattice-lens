@@ -2,19 +2,19 @@ import { describe, expect, it } from 'vitest';
 import {
   CHAT_SYSTEM_PROMPT,
   MAX_CHAT_HISTORY_MESSAGES,
+  MAX_CHAT_MESSAGE_LEN,
+  MAX_CHAT_STORED_MESSAGES,
   SCORING_RULES_SECTIONS,
-  buildAnthropicChatTurnPayload,
   buildAuditContextMessage,
-  buildOpenAiChatTurnPayload,
-  buildOpenAiResponsesPayload,
-  buildOpenAiResponsesUrl,
+  buildOpenRouterChatTurnPayload,
   buildOriginQuestion,
   buildStarterQuestions,
-  extractOpenAiResponsesContent,
+  clampChatMessage,
   formatScoringRulesForPrompt,
   getChatStorageKey,
   isTabChatState,
-  supportsOpenAiWebSearch,
+  parseChatTextSegments,
+  trimStoredChatHistory,
 } from './chat.js';
 import type { ChatMessage } from './chat.js';
 import type { AuditResult } from './types.js';
@@ -27,7 +27,8 @@ const SAMPLE_RESULT: AuditResult = {
   overallScore: 68,
   statusColor: 'yellow',
   scoreMode: 'dynamic',
-  scoreSummary: 'Main Amazon storefront uses MLKEM, while an advertising API subdomain lacks it.',
+  scoreSummary:
+    'Main Amazon storefront uses MLKEM, while an advertising API subdomain lacks it.',
   originMeta: {
     'api.stores.us-east-1.prod.mt.paets.advertising.amazon.dev:443': {
       owner: 'Amazon',
@@ -96,7 +97,7 @@ describe('chat helpers', () => {
     ]);
   });
 
-  it('validates TabChatState objects', () => {
+  it('validates TabChatState objects and clamps/trims stored messages', () => {
     expect(
       isTabChatState({
         auditedAt: 100,
@@ -106,14 +107,33 @@ describe('chat helpers', () => {
     expect(isTabChatState(null)).toBe(false);
     expect(
       isTabChatState({
+        auditedAt: Number.NaN,
+        messages: [],
+      }),
+    ).toBe(false);
+    expect(
+      isTabChatState({
         auditedAt: 100,
         messages: [{ role: 'system', content: 'invalid' }],
       }),
     ).toBe(false);
+
+    const longText = 'x'.repeat(MAX_CHAT_MESSAGE_LEN + 50);
+    expect(clampChatMessage(longText).length).toBe(MAX_CHAT_MESSAGE_LEN);
+
+    const many: ChatMessage[] = Array.from(
+      { length: MAX_CHAT_STORED_MESSAGES + 5 },
+      (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content: `m-${i}` }),
+    );
+    const trimmed = trimStoredChatHistory(many);
+    expect(trimmed).toHaveLength(MAX_CHAT_STORED_MESSAGES);
+    expect(trimmed[0]?.content).toBe('m-5');
   });
 
-  it('builds privacy-preserving audit context with labels, cert domains, and resource types', () => {
+  it('builds privacy-preserving <audit_data> context separate from the static system prompt', () => {
     const context = buildAuditContextMessage(SAMPLE_RESULT);
+    expect(context).toContain('<audit_data>');
+    expect(context).toContain('</audit_data>');
     expect(context).toContain('Site host: www.amazon.com');
     expect(context).not.toContain('/dp/B000');
     expect(context).not.toContain('secret=123');
@@ -124,84 +144,64 @@ describe('chat helpers', () => {
     expect(CHAT_SYSTEM_PROMPT).toContain(formatScoringRulesForPrompt());
     expect(CHAT_SYSTEM_PROMPT).toContain('Weakest-Link Caps');
     expect(CHAT_SYSTEM_PROMPT).toContain('PQC Ready (100)');
+    expect(CHAT_SYSTEM_PROMPT).toContain(
+      "Do NOT assume the user knows Lattice Lens's internal scoring formula",
+    );
+    expect(CHAT_SYSTEM_PROMPT).not.toContain('www.amazon.com');
   });
 
-  it('builds OpenAI and Anthropic payloads with full rubric context and capped history', () => {
+  it('builds OpenRouter chat payload with static system message, isolated audit context, capped history, and optional web plugin', () => {
     const history: ChatMessage[] = Array.from({ length: 14 }, (_, i) => ({
       role: i % 2 === 0 ? 'user' : 'assistant',
       content: `msg-${i}`,
     }));
 
-    const openAi = buildOpenAiChatTurnPayload(
+    const withoutWeb = buildOpenRouterChatTurnPayload(
       SAMPLE_RESULT,
       history,
-      'gemini-flash-latest',
+      'google/gemini-2.5-flash',
+      false,
     );
-    expect(openAi['temperature']).toBeUndefined();
-    const openAiMessages = openAi['messages'] as Array<{
+    expect(withoutWeb['model']).toBe('google/gemini-2.5-flash');
+    expect(withoutWeb['temperature']).toBeUndefined();
+    expect(withoutWeb['max_tokens']).toBe(600);
+    expect(withoutWeb['plugins']).toBeUndefined();
+
+    const messages = withoutWeb['messages'] as Array<{
       role: string;
       content: string;
     }>;
-    expect(openAiMessages).toHaveLength(1 + MAX_CHAT_HISTORY_MESSAGES);
-    expect(openAiMessages[0]?.role).toBe('system');
-    expect(openAiMessages[0]?.content).toContain(
-      '=== LATTICE LENS SCORING RULES ===',
-    );
-    expect(openAiMessages[0]?.content).toContain('=== CURRENT TAB AUDIT SNAPSHOT ===');
-    expect(openAiMessages[1]?.content).toBe('msg-4');
+    // system + user(audit_data) + assistant(ack) + MAX_CHAT_HISTORY_MESSAGES
+    expect(messages).toHaveLength(3 + MAX_CHAT_HISTORY_MESSAGES);
+    expect(messages[0]?.role).toBe('system');
+    expect(messages[0]?.content).toBe(CHAT_SYSTEM_PROMPT);
+    expect(messages[0]?.content).not.toContain('www.amazon.com');
+    expect(messages[1]?.role).toBe('user');
+    expect(messages[1]?.content).toContain('<audit_data>');
+    expect(messages[1]?.content).toContain('Site host: www.amazon.com');
+    expect(messages[2]?.role).toBe('assistant');
+    expect(messages[3]?.content).toBe('msg-4');
 
-    const anthropic = buildAnthropicChatTurnPayload(
+    const withWeb = buildOpenRouterChatTurnPayload(
       SAMPLE_RESULT,
-      history,
-      'claude-haiku-4-5',
+      history.slice(0, 1),
+      'openai/gpt-4o-mini',
       true,
     );
-    expect(anthropic['system']).toContain('=== LATTICE LENS SCORING RULES ===');
-    expect(anthropic['tools']).toBeDefined();
-    const anthropicMessages = anthropic['messages'] as Array<{
-      role: string;
-      content: string;
-    }>;
-    expect(anthropicMessages).toHaveLength(MAX_CHAT_HISTORY_MESSAGES);
-    expect(anthropicMessages[0]?.content).toBe('msg-4');
+    expect(withWeb['plugins']).toEqual([{ id: 'web', max_results: 3 }]);
   });
 
-  it('builds OpenAI Responses API payload with web_search tool and extracts output text', () => {
-    expect(supportsOpenAiWebSearch('https://api.openai.com/v1')).toBe(true);
-    expect(supportsOpenAiWebSearch('https://openrouter.ai/api/v1')).toBe(false);
-    expect(buildOpenAiResponsesUrl('https://api.openai.com/v1/')).toBe(
-      'https://api.openai.com/v1/responses',
-    );
-
-    const payload = buildOpenAiResponsesPayload(
-      SAMPLE_RESULT,
-      [{ role: 'user', content: 'What is unagi.amazon.com?' }],
-      'gpt-6.2-astra',
-    );
-    expect(payload['model']).toBe('gpt-6.2-astra');
-    expect(payload['tools']).toEqual([{ type: 'web_search' }]);
-    expect(payload['instructions']).toContain(
-      '=== LATTICE LENS SCORING RULES ===',
-    );
-
+  it('parses inline **bold** and `code` segments safely while preserving wildcards and raw HTML text', () => {
     expect(
-      extractOpenAiResponsesContent({
-        output: [
-          { type: 'web_search_call', status: 'completed' },
-          {
-            type: 'message',
-            role: 'assistant',
-            content: [
-              {
-                type: 'output_text',
-                text: 'unagi.amazon.com is an Amazon telemetry/metrics endpoint.',
-              },
-            ],
-          },
-        ],
-      }),
-    ).toBe('unagi.amazon.com is an Amazon telemetry/metrics endpoint.');
-
-    expect(extractOpenAiResponsesContent({})).toBeNull();
+      parseChatTextSegments(
+        '### Summary\n- Score is **78** because `b.wal.co` (*.wal.co) uses TLS 1.2 <tag>.',
+      ),
+    ).toEqual([
+      { kind: 'text', text: 'Summary\n• Score is ' },
+      { kind: 'bold', text: '78' },
+      { kind: 'text', text: ' because ' },
+      { kind: 'code', text: 'b.wal.co' },
+      { kind: 'text', text: ' (*.wal.co) uses TLS 1.2 <tag>.' },
+    ]);
   });
 });
