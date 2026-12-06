@@ -83,6 +83,7 @@ const activeAiAborts = new Map<number, AbortController>();
 const pendingStaticAudits = new Map<number, PendingStaticAudit>();
 const rootFrameIds = new Map<number, string>();
 const activeProbeContexts = new Map<number, ActiveProbeContext>();
+const stopRequestedGenerations = new Set<string>();
 
 async function reconcileStartup(): Promise<void> {
   const attachedTabIds = new Set<number>();
@@ -515,14 +516,15 @@ async function probeWebSocketOrigins(
 async function finishAudit(
   tabId: number,
   expectedGeneration?: string,
-): Promise<void> {
+  options: { skipProbesAndAi?: boolean } = {},
+): Promise<boolean> {
   await startupReady;
 
   if (
     expectedGeneration !== undefined &&
     activeGenerations.get(tabId) !== expectedGeneration
   ) {
-    return;
+    return false;
   }
 
   let session = null;
@@ -531,12 +533,16 @@ async function finishAudit(
   try {
     const begin = await beginAuditFinalization(tabId, expectedGeneration);
     if (begin === null) {
-      return;
+      return false;
     }
     acquiredSession = true;
     clearTabTimers(tabId, begin.generation);
 
-    if (begin.probeUrls.length > 0) {
+    const stopRequested =
+      options.skipProbesAndAi === true ||
+      stopRequestedGenerations.has(begin.generation);
+
+    if (!stopRequested && begin.probeUrls.length > 0) {
       await probeWebSocketOrigins(tabId, begin.probeUrls);
     }
 
@@ -551,26 +557,30 @@ async function finishAudit(
   }
 
   if (session === null) {
-    return;
+    return false;
   }
   if (activeGenerations.get(tabId) !== session.generation) {
-    return;
+    return false;
   }
+
+  const userStopped =
+    options.skipProbesAndAi === true ||
+    stopRequestedGenerations.delete(session.generation);
 
   let safePageUrl = session.pageUrl;
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab.url) {
-      return;
+      return false;
     }
     const sanitized = sanitizeNetworkUrl(tab.url);
     if (sanitized === null) {
-      return;
+      return false;
     }
     safePageUrl = sanitized;
   } catch {
     // Tab was closed while finalizing; abort without recreating cleared state.
-    return;
+    return false;
   }
 
   applyWebSocketWeightToAggregates(
@@ -584,6 +594,26 @@ async function finishAudit(
     auditedAt: Date.now(),
   });
   const truncated = session.aggregates.truncated || session.wsTruncated;
+
+  if (userStopped) {
+    if (staticResult.origins.length === 0) {
+      activeGenerations.delete(tabId);
+      await clearTabAuditData(tabId);
+      await clearBadge(tabId);
+      return true;
+    }
+    await publishCompletedResult(
+      tabId,
+      session.generation,
+      {
+        ...staticResult,
+        scoreMode: 'static',
+        scoreSummary: 'Stopped early; showing deterministic static score.',
+      },
+      truncated,
+    );
+    return true;
+  }
 
   const aiController = new AbortController();
   activeAiAborts.set(tabId, aiController);
@@ -600,7 +630,7 @@ async function finishAudit(
       aiController.signal,
     );
   } catch {
-    return;
+    return true;
   } finally {
     if (activeAiAborts.get(tabId) === aiController) {
       activeAiAborts.delete(tabId);
@@ -611,22 +641,29 @@ async function finishAudit(
   }
 
   await publishCompletedResult(tabId, session.generation, finalResult, truncated);
+  return true;
 }
 
 /**
- * Stops an in-progress audit at any stage: if still capturing, finalizes capture early;
- * if already awaiting OpenRouter scoring, aborts the cloud request and publishes the static score.
+ * Stops an in-progress audit immediately at any stage:
+ * - Capturing: detaches immediately and publishes the static score (or returns to idle if empty).
+ * - Probing WS: marks stop requested and detaches debugger to unblock evaluation.
+ * - AI scoring: aborts OpenRouter fetch and publishes the already-computed static score.
+ * - Pre-session / orphaned auditing state: cancels generation and resets cleanly to idle.
  */
 async function stopAudit(tabId: number): Promise<void> {
   await startupReady;
 
-  if (await hasActiveAuditSession(tabId)) {
-    await finishAudit(tabId);
-    return;
+  const currentGen = activeGenerations.get(tabId);
+  if (currentGen) {
+    stopRequestedGenerations.add(currentGen);
   }
+  clearTabTimers(tabId);
 
+  // Case 1: Active AI scoring in flight -> abort OpenRouter and publish static score immediately.
   const pending = pendingStaticAudits.get(tabId);
   if (pending && activeAiAborts.has(tabId)) {
+    stopRequestedGenerations.delete(pending.generation);
     cancelActiveAi(tabId);
     const staticFallback: AuditResult = {
       ...pending.result,
@@ -639,6 +676,35 @@ async function stopAudit(tabId: number): Promise<void> {
       staticFallback,
       pending.truncated,
     );
+    return;
+  }
+
+  // Case 2: Active capture session -> finalize immediately without WS probes or AI wait.
+  if (await hasActiveAuditSession(tabId)) {
+    const finalized = await finishAudit(tabId, undefined, {
+      skipProbesAndAi: true,
+    });
+    if (finalized) {
+      return;
+    }
+    // Session was already finalizing (e.g. inside WS probe): detach debugger to unblock it now.
+    await safeDetach(tabId);
+    return;
+  }
+
+  // Case 3: Pre-session attach or orphaned 'auditing' state -> reset cleanly to idle.
+  if (currentGen) {
+    stopRequestedGenerations.delete(currentGen);
+  }
+  activeGenerations.delete(tabId);
+  cancelActiveAi(tabId);
+  activeProbeContexts.delete(tabId);
+  rootFrameIds.delete(tabId);
+  await safeDetach(tabId);
+  const existing = await getStoredAuditResult(tabId);
+  if (existing && existing.status === 'auditing') {
+    await clearTabAuditData(tabId);
+    await clearBadge(tabId);
   }
 }
 
@@ -916,6 +982,10 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
   void (async () => {
     await startupReady;
+    const currentGen = activeGenerations.get(tabId);
+    if (currentGen && stopRequestedGenerations.has(currentGen)) {
+      return;
+    }
     const session = await consumeAuditSession(tabId);
     if (session === null) {
       return;

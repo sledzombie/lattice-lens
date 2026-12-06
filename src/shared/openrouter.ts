@@ -8,10 +8,12 @@ import {
   OPENROUTER_MODELS_CACHE_TTL_MS,
   OPENROUTER_MODELS_URL,
   OPENROUTER_ORIGIN_PATTERN,
+  OPENROUTER_USER_MODELS_URL,
   applyDynamicScore,
   buildOpenRouterScorePayload,
   extractApiErrorMessage,
   extractOpenRouterContent,
+  extractOpenRouterRefusal,
   isOpenRouterConfig,
   parseDynamicScore,
   parseOpenRouterModelsResponse,
@@ -19,7 +21,7 @@ import {
 import type { OpenRouterConfig, OpenRouterModelOption } from '../core/risk.js';
 import type { AuditResult } from '../core/types.js';
 
-const AI_REQUEST_TIMEOUT_MS = 25_000;
+const AI_REQUEST_TIMEOUT_MS = 45_000;
 const MODELS_FETCH_TIMEOUT_MS = 10_000;
 const MAX_API_RESPONSE_BYTES = 256 * 1024;
 const MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -44,13 +46,22 @@ export async function loadOpenRouterConfig(): Promise<OpenRouterConfig | null> {
 export async function saveOpenRouterConfig(
   config: OpenRouterConfig,
 ): Promise<void> {
+  const prev = await loadOpenRouterConfig().catch(() => null);
   await chrome.storage.local.set({ [AI_CONFIG_STORAGE_KEY]: config });
+  if (prev?.apiKey !== config.apiKey) {
+    await chrome.storage.session
+      .remove(OPENROUTER_MODELS_CACHE_KEY)
+      .catch(() => undefined);
+  }
 }
 
 export async function clearOpenRouterConfig(): Promise<{
   permissionRemoved: boolean;
 }> {
   await chrome.storage.local.remove(AI_CONFIG_STORAGE_KEY);
+  await chrome.storage.session
+    .remove(OPENROUTER_MODELS_CACHE_KEY)
+    .catch(() => undefined);
   try {
     const hadPermission = await hasOpenRouterPermission();
     if (!hadPermission) {
@@ -134,6 +145,7 @@ async function readBoundedJson(
 
 interface ModelsCacheEntry {
   fetchedAt: number;
+  scopedToUser: boolean;
   models: OpenRouterModelOption[];
 }
 
@@ -145,6 +157,7 @@ function isModelsCacheEntry(value: unknown): value is ModelsCacheEntry {
   if (
     typeof obj['fetchedAt'] !== 'number' ||
     !Number.isFinite(obj['fetchedAt']) ||
+    typeof obj['scopedToUser'] !== 'boolean' ||
     !Array.isArray(obj['models'])
   ) {
     return false;
@@ -158,17 +171,60 @@ function isModelsCacheEntry(value: unknown): value is ModelsCacheEntry {
   );
 }
 
+async function fetchModelsFromUrl(
+  url: string,
+  signal: AbortSignal,
+  apiKey?: string,
+): Promise<OpenRouterModelOption[] | null> {
+  const headers: Record<string, string> = {};
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  const response = await fetch(url, {
+    method: 'GET',
+    credentials: 'omit',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    headers,
+    signal,
+  });
+  if (!response.ok) {
+    await cancelBody(response);
+    return null;
+  }
+  const data = await readBoundedJson(response, MAX_MODELS_RESPONSE_BYTES);
+  const models = parseOpenRouterModelsResponse(data);
+  return models.length > 0 ? models : null;
+}
+
 /**
- * Fetches and caches the live OpenRouter model catalog (`GET /api/v1/models`) when
- * OpenRouter host permission is granted. Falls back cleanly to curated defaults.
+ * Fetches and caches the live OpenRouter model catalog when OpenRouter host permission
+ * is granted. When an API key is available, queries `GET /api/v1/models/user` so the list
+ * only includes models accessible to the user's account/tier, falling back to `/models`.
  */
 export async function fetchOpenRouterModels(
   forceRefresh = false,
-): Promise<{ models: OpenRouterModelOption[]; isLive: boolean }> {
+  apiKeyOverride?: string,
+): Promise<{
+  models: OpenRouterModelOption[];
+  isLive: boolean;
+  scopedToUser: boolean;
+}> {
   const permitted = await hasOpenRouterPermission();
   if (!permitted) {
-    return { models: [...DEFAULT_OPENROUTER_MODELS], isLive: false };
+    return {
+      models: [...DEFAULT_OPENROUTER_MODELS],
+      isLive: false,
+      scopedToUser: false,
+    };
   }
+
+  const storedConfig =
+    apiKeyOverride === undefined
+      ? await loadOpenRouterConfig().catch(() => null)
+      : null;
+  const apiKey = (apiKeyOverride ?? storedConfig?.apiKey ?? '').trim();
+  const wantUserScoped = apiKey.length > 0;
 
   if (!forceRefresh) {
     try {
@@ -179,9 +235,14 @@ export async function fetchOpenRouterModels(
       if (
         isModelsCacheEntry(cached) &&
         cached.models.length > 0 &&
+        (!wantUserScoped || cached.scopedToUser) &&
         Date.now() - cached.fetchedAt < OPENROUTER_MODELS_CACHE_TTL_MS
       ) {
-        return { models: cached.models, isLive: true };
+        return {
+          models: cached.models,
+          isLive: true,
+          scopedToUser: cached.scopedToUser,
+        };
       }
     } catch {
       // Ignore cache read failures and proceed to fetch.
@@ -192,49 +253,92 @@ export async function fetchOpenRouterModels(
   const timer = setTimeout(() => controller.abort(), MODELS_FETCH_TIMEOUT_MS);
 
   try {
-    const response = await fetch(OPENROUTER_MODELS_URL, {
-      method: 'GET',
-      credentials: 'omit',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      await cancelBody(response);
-      return { models: [...DEFAULT_OPENROUTER_MODELS], isLive: false };
+    let models: OpenRouterModelOption[] | null = null;
+    let scopedToUser = false;
+
+    if (wantUserScoped) {
+      models = await fetchModelsFromUrl(
+        OPENROUTER_USER_MODELS_URL,
+        controller.signal,
+        apiKey,
+      );
+      if (models !== null) {
+        scopedToUser = true;
+      }
     }
-    const data = await readBoundedJson(response, MAX_MODELS_RESPONSE_BYTES);
-    const models = parseOpenRouterModelsResponse(data);
-    if (models.length === 0) {
-      return { models: [...DEFAULT_OPENROUTER_MODELS], isLive: false };
+
+    if (models === null) {
+      models = await fetchModelsFromUrl(
+        OPENROUTER_MODELS_URL,
+        controller.signal,
+      );
     }
-    const cacheEntry: ModelsCacheEntry = { fetchedAt: Date.now(), models };
+
+    if (models === null) {
+      return {
+        models: [...DEFAULT_OPENROUTER_MODELS],
+        isLive: false,
+        scopedToUser: false,
+      };
+    }
+
+    const cacheEntry: ModelsCacheEntry = {
+      fetchedAt: Date.now(),
+      scopedToUser,
+      models,
+    };
     await chrome.storage.session
       .set({ [OPENROUTER_MODELS_CACHE_KEY]: cacheEntry })
       .catch(() => undefined);
-    return { models, isLive: true };
+    return { models, isLive: true, scopedToUser };
   } catch {
-    return { models: [...DEFAULT_OPENROUTER_MODELS], isLive: false };
+    return {
+      models: [...DEFAULT_OPENROUTER_MODELS],
+      isLive: false,
+      scopedToUser: false,
+    };
   } finally {
     clearTimeout(timer);
   }
+}
+
+function extractErrorSearchText(errorData: unknown): string {
+  const parts = [extractApiErrorMessage(errorData, 400)];
+  const payload = Array.isArray(errorData) ? errorData[0] : errorData;
+  if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
+    const err = (payload as Record<string, unknown>)['error'];
+    if (typeof err === 'object' && err !== null && !Array.isArray(err)) {
+      const meta = (err as Record<string, unknown>)['metadata'];
+      if (typeof meta === 'object' && meta !== null && !Array.isArray(meta)) {
+        const raw = (meta as Record<string, unknown>)['raw'];
+        if (typeof raw === 'string') {
+          parts.push(raw);
+        }
+      }
+    }
+  }
+  return parts.join(' ').toLowerCase();
 }
 
 function shouldRetryWithoutFeature(
   errorData: unknown,
   featureKeywords: readonly string[],
 ): boolean {
-  const message = extractApiErrorMessage(errorData, 400).toLowerCase();
-  // Do not retry auth, billing, or unknown-model errors.
+  const message = extractErrorSearchText(errorData);
+  // Never retry auth, billing, or unknown-model/no-endpoint errors.
   if (
     message.includes('api key') ||
     message.includes('unauthorized') ||
     message.includes('credits') ||
-    message.includes('not a valid model')
+    message.includes('not a valid model') ||
+    message.includes('no endpoints found')
   ) {
     return false;
   }
-  return featureKeywords.some((kw) => message.includes(kw));
+  return (
+    message.includes('provider returned error') ||
+    featureKeywords.some((kw) => message.includes(kw))
+  );
 }
 
 async function postOpenRouter(
@@ -323,7 +427,7 @@ export async function maybeApplyDynamicScore(
   try {
     let response = await postOpenRouter(
       config.apiKey,
-      buildOpenRouterScorePayload(staticResult, config.model, true),
+      buildOpenRouterScorePayload(staticResult, config.model, true, true),
       deadline.signal,
     );
     let data = await readBoundedJson(response);
@@ -332,16 +436,19 @@ export async function maybeApplyDynamicScore(
       response.status === 400 &&
       shouldRetryWithoutFeature(data, [
         'response_format',
+        'json_schema',
         'json_object',
         'json mode',
         'structured',
+        'reasoning',
+        'effort',
         'unsupported',
         'parameter',
       ])
     ) {
       const retry = await postOpenRouter(
         config.apiKey,
-        buildOpenRouterScorePayload(staticResult, config.model, false),
+        buildOpenRouterScorePayload(staticResult, config.model, false, false),
         deadline.signal,
       );
       const retryData = await readBoundedJson(retry);
@@ -354,16 +461,23 @@ export async function maybeApplyDynamicScore(
     }
 
     const rawContent = extractOpenRouterContent(data);
-    if (rawContent === null) {
+    if (rawContent === null || rawContent.trim().length === 0) {
+      const refusal = extractOpenRouterRefusal(data);
+      if (refusal !== null) {
+        throw new Error(refusal);
+      }
       throw new Error('Model response did not include message content.');
     }
 
     const parsed = parseDynamicScore(rawContent);
     if (parsed === null) {
+      const refusal = extractOpenRouterRefusal(data);
       return {
         ...staticResult,
         scoreMode: 'static',
-        scoreSummary: 'Used static score (model returned unreadable JSON).',
+        scoreSummary: refusal
+          ? `Used static score (${refusal}).`
+          : 'Used static score (model returned unreadable JSON).',
       };
     }
 
@@ -410,6 +524,7 @@ export async function runOpenRouterChatTurn(
         history,
         config.model,
         config.webSearch,
+        true,
       ),
       deadline.signal,
     );
@@ -417,18 +532,25 @@ export async function runOpenRouterChatTurn(
 
     if (
       response.status === 400 &&
-      config.webSearch &&
       shouldRetryWithoutFeature(data, [
         'plugin',
         'web',
         'search',
+        'reasoning',
+        'effort',
         'unsupported',
         'parameter',
       ])
     ) {
       const retry = await postOpenRouter(
         config.apiKey,
-        buildOpenRouterChatTurnPayload(result, history, config.model, false),
+        buildOpenRouterChatTurnPayload(
+          result,
+          history,
+          config.model,
+          false,
+          false,
+        ),
         deadline.signal,
       );
       const retryData = await readBoundedJson(retry);
@@ -444,6 +566,10 @@ export async function runOpenRouterChatTurn(
 
     const content = extractOpenRouterContent(data);
     if (content === null || content.trim().length === 0) {
+      const refusal = extractOpenRouterRefusal(data);
+      if (refusal !== null) {
+        throw new Error(refusal);
+      }
       throw new Error('Model returned an empty reply.');
     }
     return content.trim();

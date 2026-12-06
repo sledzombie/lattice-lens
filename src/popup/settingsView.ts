@@ -220,35 +220,37 @@ export function renderSettingsPanel(
       return;
     }
     modelStatusEl.textContent = 'Loading models…';
-    void fetchOpenRouterModels(forceRefresh).then(({ models, isLive }) => {
-      if (disposed || !container.isConnected) {
-        return;
-      }
-      allModels = models;
-      modelStatusEl.replaceChildren();
-      if (isLive) {
-        modelStatusEl.append(
-          document.createTextNode(`${models.length} models · `),
-        );
-        const refreshBtn = el('button', 'model-refresh-btn', 'Refresh');
-        refreshBtn.type = 'button';
-        refreshBtn.addEventListener('click', () => {
-          loadModelCatalog(true);
-        });
-        modelStatusEl.append(refreshBtn);
-      } else {
-        modelStatusEl.textContent = 'Popular defaults';
-      }
-      if (dropdownOpen) {
-        const exactMatch = allModels.some(
-          (m) => m.id === modelInput.value.trim(),
-        );
-        renderDropdown(exactMatch ? '' : modelInput.value);
-      }
-    });
+    const currentKey = keyInput.value.trim();
+    void fetchOpenRouterModels(forceRefresh, currentKey || undefined).then(
+      ({ models, isLive, scopedToUser }) => {
+        if (disposed || !container.isConnected) {
+          return;
+        }
+        allModels = models;
+        modelStatusEl.replaceChildren();
+        if (isLive) {
+          const label = scopedToUser
+            ? `${models.length} accessible · `
+            : `${models.length} models · `;
+          modelStatusEl.append(document.createTextNode(label));
+          const refreshBtn = el('button', 'model-refresh-btn', 'Refresh');
+          refreshBtn.type = 'button';
+          refreshBtn.addEventListener('click', () => {
+            loadModelCatalog(true);
+          });
+          modelStatusEl.append(refreshBtn);
+        } else {
+          modelStatusEl.textContent = 'Popular defaults';
+        }
+        if (dropdownOpen) {
+          const exactMatch = allModels.some(
+            (m) => m.id === modelInput.value.trim(),
+          );
+          renderDropdown(exactMatch ? '' : modelInput.value);
+        }
+      },
+    );
   };
-
-  loadModelCatalog(false);
 
   const keyGroup = el('div', 'field-group');
   keyGroup.append(el('label', 'field-label', 'OpenRouter API Key'));
@@ -258,6 +260,8 @@ export function renderSettingsPanel(
   keyInput.autocomplete = 'off';
   keyInput.value = initial.apiKey;
   keyGroup.append(keyInput);
+
+  loadModelCatalog(false);
 
   const webSearchLabel = el('label', 'toggle-label');
   const webSearchInput = el('input');

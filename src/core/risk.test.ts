@@ -6,11 +6,13 @@ import {
   OPENROUTER_MODEL_PRESETS,
   OPENROUTER_MODELS_URL,
   OPENROUTER_ORIGIN_PATTERN,
+  OPENROUTER_USER_MODELS_URL,
   applyDynamicScore,
   buildDynamicScorePrompt,
   buildOpenRouterScorePayload,
   extractApiErrorMessage,
   extractOpenRouterContent,
+  extractOpenRouterRefusal,
   filterOpenRouterModels,
   formatOriginAttributionLabel,
   formatOriginRoleLabel,
@@ -126,14 +128,18 @@ describe('OpenRouter constants and payload builders', () => {
     const payload = buildOpenRouterScorePayload(result, 'google/gemini-2.5-flash');
     expect(payload['model']).toBe('google/gemini-2.5-flash');
     expect(payload['temperature']).toBeUndefined();
-    expect(payload['response_format']).toEqual({ type: 'json_object' });
+    expect(payload['max_tokens']).toBe(4096);
+    expect(payload['reasoning']).toEqual({ effort: 'low', exclude: true });
+    expect(payload['response_format']).toMatchObject({ type: 'json_schema' });
 
     const payloadNoJson = buildOpenRouterScorePayload(
       result,
       'google/gemini-2.5-flash',
       false,
+      false,
     );
     expect(payloadNoJson['response_format']).toBeUndefined();
+    expect(payloadNoJson['reasoning']).toBeUndefined();
   });
 
   it('strips angle brackets and control chars from untrusted cert fields in prompts', () => {
@@ -181,10 +187,26 @@ describe('OpenRouter response and error extractors', () => {
     expect(extractOpenRouterContent({})).toBeNull();
   });
 
-  it('extracts clean OpenRouter error messages, redacts key-like tokens, and bounds length', () => {
+  it('extracts clean OpenRouter error messages, upstream metadata.raw, refusals, and redacts tokens', () => {
     expect(
       extractApiErrorMessage({ error: { message: 'Invalid API key' } }, 401),
     ).toBe('OpenRouter 401: Invalid API key');
+    expect(
+      extractApiErrorMessage(
+        {
+          error: {
+            message: 'Provider returned error',
+            metadata: {
+              provider_name: 'Anthropic',
+              raw: JSON.stringify({
+                error: { message: 'Output blocked by content filtering policy' },
+              }),
+            },
+          },
+        },
+        400,
+      ),
+    ).toBe('OpenRouter 400 (Anthropic): Output blocked by content filtering policy');
     expect(
       extractApiErrorMessage(
         { error: { message: 'Rejected Bearer secret123 and sk-or-v1-abcdefghij' } },
@@ -197,6 +219,22 @@ describe('OpenRouter response and error extractors', () => {
     expect(extractApiErrorMessage(null, 500)).toBe(
       'OpenRouter request failed (HTTP 500).',
     );
+
+    expect(
+      extractOpenRouterRefusal({
+        choices: [{ message: { content: null, refusal: 'Cannot assist' } }],
+      }),
+    ).toBe('Cannot assist');
+    expect(
+      extractOpenRouterRefusal({
+        choices: [{ finish_reason: 'content_filter', message: { content: '' } }],
+      }),
+    ).toBe('Blocked by provider content filter.');
+    expect(
+      extractOpenRouterRefusal({
+        choices: [{ finish_reason: 'length', message: { content: '' } }],
+      }),
+    ).toContain('ran out of output tokens');
   });
 });
 
@@ -245,6 +283,20 @@ describe('parseDynamicScore', () => {
     expect(parseDynamicScore('not json')).toBeNull();
     expect(parseDynamicScore('{"dynamicScore":"high","summary":"x"}')).toBeNull();
     expect(parseDynamicScore('{"dynamicScore":50,"summary":""}')).toBeNull();
+
+    // Handles prose before/after fenced JSON, trailing commas, and dynamic_score alias
+    const noisy = [
+      'Here is my analysis:',
+      '```json',
+      '{"dynamic_score": 74, "summary": "Main site uses MLKEM.", "origins": [],}',
+      '```',
+      'Note: {extra braces in prose}',
+    ].join('\n');
+    expect(parseDynamicScore(noisy)).toEqual({
+      dynamicScore: 74,
+      summary: 'Main site uses MLKEM.',
+      originMeta: {},
+    });
   });
 });
 
@@ -426,19 +478,54 @@ describe('lookupOriginAttribution and isOpenRouterConfig', () => {
     ).toBe(false);
   });
 
-  it('parses and filters OpenRouter /models catalog safely', () => {
+  it('parses and filters OpenRouter /models catalog safely, excluding tilde aliases, batch, and non-text models', () => {
     expect(OPENROUTER_MODELS_URL).toBe('https://openrouter.ai/api/v1/models');
+    expect(OPENROUTER_USER_MODELS_URL).toBe(
+      'https://openrouter.ai/api/v1/models/user',
+    );
     expect(DEFAULT_OPENROUTER_MODELS.length).toBeGreaterThanOrEqual(5);
 
     const parsed = parseOpenRouterModelsResponse({
       data: [
-        { id: 'openai/gpt-4o-mini', name: 'OpenAI: GPT-4o mini' },
-        { id: 'anthropic/claude-haiku-4.5', name: 'Anthropic: Claude Haiku 4.5\n' },
+        {
+          id: 'openai/gpt-4o-mini',
+          name: 'OpenAI: GPT-4o mini',
+          created: 1700000000,
+          architecture: { output_modalities: ['text'] },
+          supported_parameters: ['max_tokens'],
+        },
+        {
+          id: 'anthropic/claude-haiku-4.5',
+          name: 'Anthropic: Claude Haiku 4.5\n',
+          created: 1750000000,
+          architecture: { output_modalities: ['text'] },
+          supported_parameters: ['max_tokens'],
+        },
+        {
+          id: '~anthropic/claude-haiku-latest',
+          name: 'Anthropic: Claude Haiku Latest',
+          alias_target: { slug: 'anthropic/claude-haiku-4.5' },
+        },
+        {
+          id: 'anthropic/claude-haiku-4.5:batch',
+          name: 'Anthropic: Claude Haiku 4.5 (batch)',
+        },
+        {
+          id: 'image-gen/flux',
+          name: 'Image Only',
+          architecture: { output_modalities: ['image'] },
+        },
+        {
+          id: 'empty/no-params',
+          name: 'No params',
+          supported_parameters: [],
+        },
         { id: 'openai/gpt-4o-mini', name: 'Duplicate ignored' },
         { id: '', name: 'Empty ignored' },
         null,
       ],
     });
+    // Sorted newest (created desc) first, with tilde/batch/non-text/empty-params excluded
     expect(parsed).toEqual([
       { id: 'anthropic/claude-haiku-4.5', name: 'Anthropic: Claude Haiku 4.5' },
       { id: 'openai/gpt-4o-mini', name: 'OpenAI: GPT-4o mini' },

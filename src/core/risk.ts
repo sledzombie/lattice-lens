@@ -23,8 +23,10 @@ export const AI_CONFIG_STORAGE_KEY = 'pqc_ai_config';
 export const OPENROUTER_API_URL =
   'https://openrouter.ai/api/v1/chat/completions';
 export const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
+export const OPENROUTER_USER_MODELS_URL =
+  'https://openrouter.ai/api/v1/models/user';
 export const OPENROUTER_ORIGIN_PATTERN = 'https://openrouter.ai/*';
-export const OPENROUTER_MODELS_CACHE_KEY = 'openrouter_models_cache';
+export const OPENROUTER_MODELS_CACHE_KEY = 'openrouter_models_cache_v3';
 export const OPENROUTER_MODELS_CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_OPENROUTER_MODELS = 1000;
 
@@ -252,22 +254,68 @@ export function buildDynamicScorePrompt(result: AuditResult): string {
   return lines.join('\n');
 }
 
+export const DYNAMIC_SCORE_RESPONSE_FORMAT = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'lattice_lens_dynamic_score',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        dynamicScore: { type: 'integer' },
+        summary: { type: 'string' },
+        origins: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              origin: { type: 'string' },
+              owner: { type: 'string' },
+              role: {
+                type: 'string',
+                enum: [
+                  'primary',
+                  'auth_payment',
+                  'api',
+                  'telemetry',
+                  'tracker_ads',
+                  'cdn_static',
+                  'other',
+                ],
+              },
+            },
+            required: ['origin', 'owner', 'role'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['dynamicScore', 'summary', 'origins'],
+      additionalProperties: false,
+    },
+  },
+} as const;
+
 export function buildOpenRouterScorePayload(
   result: AuditResult,
   model: string,
   useJsonMode = true,
+  includeReasoningConfig = true,
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     model,
-    max_tokens: 1500,
+    max_tokens: 4096,
     messages: [
       { role: 'system', content: RISK_SYSTEM_PROMPT },
       { role: 'user', content: buildDynamicScorePrompt(result) },
     ],
   };
 
+  if (includeReasoningConfig) {
+    payload['reasoning'] = { effort: 'low', exclude: true };
+  }
+
   if (useJsonMode) {
-    payload['response_format'] = { type: 'json_object' };
+    payload['response_format'] = DYNAMIC_SCORE_RESPONSE_FORMAT;
   }
 
   return payload;
@@ -301,6 +349,33 @@ export function extractOpenRouterContent(data: unknown): string | null {
   return null;
 }
 
+export function extractOpenRouterRefusal(data: unknown): string | null {
+  if (!isRecord(data) || !Array.isArray(data['choices'])) {
+    return null;
+  }
+  const first: unknown = data['choices'][0];
+  if (!isRecord(first)) {
+    return null;
+  }
+  const message = first['message'];
+  if (isRecord(message) && typeof message['refusal'] === 'string') {
+    const trimmed = sanitizeErrorText(message['refusal']);
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  if (
+    first['finish_reason'] === 'content_filter' ||
+    first['native_finish_reason'] === 'content_filter'
+  ) {
+    return 'Blocked by provider content filter.';
+  }
+  if (first['finish_reason'] === 'length') {
+    return 'Model ran out of output tokens while reasoning; try a faster model.';
+  }
+  return null;
+}
+
 function sanitizeErrorText(raw: string): string {
   const redacted = raw
     .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
@@ -311,16 +386,59 @@ function sanitizeErrorText(raw: string): string {
   return redacted.length > 140 ? `${redacted.slice(0, 139)}…` : redacted;
 }
 
+function extractUpstreamRawDetail(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      const innerErr = parsed['error'];
+      if (isRecord(innerErr) && typeof innerErr['message'] === 'string') {
+        return sanitizeErrorText(innerErr['message']);
+      }
+      if (typeof parsed['message'] === 'string') {
+        return sanitizeErrorText(parsed['message']);
+      }
+    }
+  } catch {
+    // Plain text upstream error.
+  }
+  return sanitizeErrorText(trimmed);
+}
+
 export function extractApiErrorMessage(data: unknown, status: number): string {
   const payload = Array.isArray(data) ? data[0] : data;
   if (isRecord(payload)) {
     const err = payload['error'];
-    if (
-      isRecord(err) &&
-      typeof err['message'] === 'string' &&
-      err['message'].trim()
-    ) {
-      return `OpenRouter ${status}: ${sanitizeErrorText(err['message'])}`;
+    if (isRecord(err)) {
+      const meta = isRecord(err['metadata']) ? err['metadata'] : null;
+      const providerName =
+        meta && typeof meta['provider_name'] === 'string'
+          ? sanitizeErrorText(meta['provider_name'])
+          : '';
+      const rawDetail =
+        meta && typeof meta['raw'] === 'string'
+          ? extractUpstreamRawDetail(meta['raw'])
+          : null;
+      const topMsg =
+        typeof err['message'] === 'string' && err['message'].trim()
+          ? sanitizeErrorText(err['message'])
+          : '';
+
+      if (rawDetail && topMsg.toLowerCase() === 'provider returned error') {
+        const prefix = providerName
+          ? `OpenRouter ${status} (${providerName})`
+          : `OpenRouter ${status}`;
+        return `${prefix}: ${rawDetail}`;
+      }
+      if (topMsg) {
+        return `OpenRouter ${status}: ${topMsg}`;
+      }
+      if (rawDetail) {
+        return `OpenRouter ${status}: ${rawDetail}`;
+      }
     }
     if (typeof err === 'string' && err.trim()) {
       return `OpenRouter ${status}: ${sanitizeErrorText(err)}`;
@@ -332,18 +450,73 @@ export function extractApiErrorMessage(data: unknown, status: number): string {
   return `OpenRouter request failed (HTTP ${status}).`;
 }
 
-function stripJsonFences(raw: string): string {
+function extractJsonCandidates(raw: string): string[] {
   const trimmed = raw.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  if (fenced && fenced[1] !== undefined) {
-    return fenced[1].trim();
+  const candidates: string[] = [];
+
+  // 1. Any fenced code block (even if preceded or followed by prose).
+  const fenceRegex = /```(?:json)?\s*([\s\S]*?)\s*```/gi;
+  for (const match of trimmed.matchAll(fenceRegex)) {
+    if (match[1]) {
+      candidates.push(match[1].trim());
+    }
   }
+
+  // 2. First balanced top-level JSON object via brace tracking.
   const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
+  if (firstBrace !== -1) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = firstBrace; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          candidates.push(trimmed.slice(firstBrace, i + 1));
+          break;
+        }
+      }
+    }
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (lastBrace > firstBrace) {
+      candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+    }
   }
-  return trimmed;
+
+  candidates.push(trimmed);
+  return candidates;
+}
+
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  for (const candidate of extractJsonCandidates(raw)) {
+    const attempts = [candidate, candidate.replace(/,\s*([}\]])/g, '$1')];
+    for (const text of attempts) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (isRecord(parsed)) {
+          return parsed;
+        }
+      } catch {
+        // Try next candidate.
+      }
+    }
+  }
+  return null;
 }
 
 function normalizeOriginKey(raw: string): string | null {
@@ -427,20 +600,23 @@ function parseOriginMeta(
  * Parses and validates JSON returned by OpenRouter into a `ParsedDynamicScore`.
  */
 export function parseDynamicScore(raw: string): ParsedDynamicScore | null {
-  const cleaned = stripJsonFences(raw);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
+  const parsed = tryParseJsonObject(raw);
+  if (parsed === null) {
     return null;
   }
 
-  if (!isRecord(parsed)) {
-    return null;
+  const rawScoreCandidate =
+    parsed['dynamicScore'] ?? parsed['dynamic_score'] ?? parsed['score'];
+  let rawScore: number | null = null;
+  if (typeof rawScoreCandidate === 'number' && Number.isFinite(rawScoreCandidate)) {
+    rawScore = rawScoreCandidate;
+  } else if (
+    typeof rawScoreCandidate === 'string' &&
+    /^\s*\d+(?:\.\d+)?\s*$/.test(rawScoreCandidate)
+  ) {
+    rawScore = Number(rawScoreCandidate);
   }
-
-  const rawScore = parsed['dynamicScore'];
-  if (typeof rawScore !== 'number' || !Number.isFinite(rawScore)) {
+  if (rawScore === null || !Number.isFinite(rawScore)) {
     return null;
   }
 
@@ -538,7 +714,9 @@ export function isOpenRouterConfig(value: unknown): value is OpenRouterConfig {
 
 /**
  * Parses OpenRouter's `GET /api/v1/models` payload into a bounded, deduplicated,
- * sanitized list of `{ id, name }` options for the popup combobox.
+ * sanitized list of interactive chat `{ id, name }` options for the popup combobox.
+ * Filters out `~` dynamic family aliases, `:batch` async-only models, non-text
+ * output models, and models with empty `supported_parameters`.
  */
 export function parseOpenRouterModelsResponse(
   data: unknown,
@@ -548,7 +726,7 @@ export function parseOpenRouterModelsResponse(
   }
 
   const seen = new Set<string>();
-  const models: OpenRouterModelOption[] = [];
+  const entries: Array<{ option: OpenRouterModelOption; created: number }> = [];
 
   for (const item of data['data']) {
     if (!isRecord(item) || typeof item['id'] !== 'string') {
@@ -558,17 +736,54 @@ export function parseOpenRouterModelsResponse(
     if (!id || seen.has(id)) {
       continue;
     }
+
+    // Exclude dynamic tilde family aliases (`~anthropic/...`), alias pointers,
+    // and asynchronous `:batch` models that do not work with /chat/completions.
+    if (
+      id.startsWith('~') ||
+      id.includes('/~') ||
+      (item['alias_target'] !== undefined && item['alias_target'] !== null) ||
+      id.endsWith(':batch')
+    ) {
+      continue;
+    }
+
+    // Exclude non-text output models (image/audio/embedding-only).
+    const arch = item['architecture'];
+    if (isRecord(arch) && Array.isArray(arch['output_modalities'])) {
+      const outputs = arch['output_modalities'];
+      if (!outputs.some((m) => typeof m === 'string' && m === 'text')) {
+        continue;
+      }
+    }
+
+    // Exclude placeholder entries with zero supported chat parameters.
+    const supportedParams = item['supported_parameters'];
+    if (Array.isArray(supportedParams) && supportedParams.length === 0) {
+      continue;
+    }
+
     seen.add(id);
     const rawName = typeof item['name'] === 'string' ? item['name'] : '';
     const name = sanitizeField(rawName, 128) || id;
-    models.push({ id, name });
-    if (models.length >= MAX_OPENROUTER_MODELS) {
+    const created =
+      typeof item['created'] === 'number' && Number.isFinite(item['created'])
+        ? item['created']
+        : 0;
+    entries.push({ option: { id, name }, created });
+    if (entries.length >= MAX_OPENROUTER_MODELS) {
       break;
     }
   }
 
-  models.sort((a, b) => a.id.localeCompare(b.id));
-  return models;
+  entries.sort((a, b) => {
+    if (b.created !== a.created) {
+      return b.created - a.created;
+    }
+    return a.option.id.localeCompare(b.option.id);
+  });
+
+  return entries.map((e) => e.option);
 }
 
 /**

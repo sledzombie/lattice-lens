@@ -164,7 +164,8 @@ describe('chat helpers', () => {
     );
     expect(withoutWeb['model']).toBe('google/gemini-2.5-flash');
     expect(withoutWeb['temperature']).toBeUndefined();
-    expect(withoutWeb['max_tokens']).toBe(600);
+    expect(withoutWeb['max_tokens']).toBe(2048);
+    expect(withoutWeb['reasoning']).toEqual({ effort: 'low', exclude: true });
     expect(withoutWeb['plugins']).toBeUndefined();
 
     const messages = withoutWeb['messages'] as Array<{

@@ -314,11 +314,12 @@ export function buildOpenRouterChatTurnPayload(
   history: readonly ChatMessage[],
   model: string,
   enableWebSearch = false,
+  includeReasoningConfig = true,
 ): Record<string, unknown> {
   const recent = trimOutboundHistory(history);
   const payload: Record<string, unknown> = {
     model,
-    max_tokens: 600,
+    max_tokens: 2048,
     messages: [
       {
         role: 'system',
@@ -336,6 +337,10 @@ export function buildOpenRouterChatTurnPayload(
       ...recent.map((m) => ({ role: m.role, content: m.content })),
     ],
   };
+
+  if (includeReasoningConfig) {
+    payload['reasoning'] = { effort: 'low', exclude: true };
+  }
 
   if (enableWebSearch) {
     payload['plugins'] = [{ id: 'web', max_results: 3 }];
