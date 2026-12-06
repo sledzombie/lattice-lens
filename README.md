@@ -105,7 +105,7 @@ When enabled, AI mode adds three things:
 
 ### Privacy in AI Mode
 
-- Chrome only grants network permission to `https://openrouter.ai/*` when you save your key. Clearing your settings removes both the key and the permission.
+- The manifest declares `optional_host_permissions` only for `https://openrouter.ai/*`, and the extension checks that this permission is granted before making any OpenRouter request. Clearing your settings removes both your API key and that host permission. (Note: in Chrome, `optional_host_permissions` does not act as a hard outbound firewall, so always inspect the code yourself.)
 - Dynamic scoring sends only **hostnames, ports, TLS/cipher metadata, resource types, and certificate root domains**. It never sends URL paths, query strings, cookies, or page content.
 - In Ask AI, your typed questions are also sent to OpenRouter (and to search providers only if you check the opt-in web search box).
 
