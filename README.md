@@ -1,51 +1,126 @@
 # Lattice Lens
 
-An on-demand Chrome Manifest V3 extension that inspects the active tab's TLS/QUIC and WebSocket connections—including cross-origin iframes (OOPIFs) and Web Workers—via Chrome DevTools Protocol (`chrome.debugger`), scores post-quantum (`ML-KEM`) readiness (`0–100`), displays a color-coded score on the toolbar badge, and provides an origin breakdown with optional OpenRouter AI dynamic scoring and Q&A.
+Lattice Lens is a Chrome extension that checks whether the website you are visiting uses post-quantum encryption. It inspects every server the tab talks to and gives the page a score from `0` to `100`.
 
-## Features
+## Why
 
-- **Full-tab transport capture:** Audits main frame, cross-origin iframes (`Target.setAutoAttach`), Web Workers, and WebSockets (`ws://` directly; public `wss://`-only origins via lightweight pre-detach `GET` TLS probes in an isolated world).
-- **Deterministic Static Score (`0–100`):** Zero external calls by default—scores every observed `hostname:port` by worst-case protocol and key exchange, weighted by resource priority (`3x` Document/XHR/Fetch/WebSocket, `2x` Script/Subdocument, `1x` other) with weakest-link caps.
-- **Optional OpenRouter AI Dynamic Score & Ask AI:** Configure any OpenRouter model (e.g., `google/gemini-2.5-flash`, `openai/gpt-4o-mini`, `anthropic/claude-haiku-4.5`) in the popup's **AI** drawer. Uses `optional_host_permissions` pinned exclusively to `https://openrouter.ai/*`, sending hostnames + TLS/cert metadata only—never URL paths, query strings, or page content. Infers origin **Owner · Role** (`Primary`, `Auth / Pay`, `API`, `Telemetry`, `Tracker / Ads`, `Static CDN`), computes a guarded dynamic score, and unlocks an **Ask AI** tab (with optional OpenRouter web search plugin).
-- **Transparent Rules (`?`):** Click `?` in the popup header to view the exact scoring & labeling rules shared with the AI backend.
+Most encrypted web traffic today relies on classical key exchange algorithms such as X25519 or P-256. These algorithms are safe against conventional computers, but a sufficiently large quantum computer could break them in the future.
 
-## Scoring Tiers
+This creates a risk known as **harvest now, decrypt later** (HNDL). An attacker can record encrypted traffic today, store it, and wait until quantum computers can decrypt it years later. For long-lived sensitive data such as banking, healthcare, email, or private messages, waiting to upgrade is too late.
 
-| Tier | Score | Criteria |
+To defend against this, Chrome and modern web servers are rolling out **post-quantum hybrid key exchange**. It combines a classical algorithm with **ML-KEM** (Module-Lattice-Based Key-Encapsulation Mechanism), a NIST-standardized post-quantum algorithm based on lattice math. A common hybrid group in Chrome is `X25519MLKEM768`. Even if one side is broken later, the other still protects the session.
+
+Two problems make it hard to see whether a site is actually protected:
+
+1. **Chrome does not show post-quantum status at a glance.** You have to open Chrome DevTools, open the Security or Network panel, and inspect individual requests by hand.
+2. **One webpage is rarely one connection.** A modern site often connects to 10 to 50 different servers for APIs, login widgets, embedded iframes, scripts, WebSockets, and analytics. The main homepage may use ML-KEM while a checkout API or background subdomain still uses classical TLS 1.3 or older TLS 1.2.
+
+Lattice Lens audits the entire tab in one click and surfaces every server that is falling behind.
+
+## How It Works
+
+Lattice Lens runs only when you ask it to. It does not monitor your browsing in the background.
+
+1. Click the Lattice Lens icon in Chrome and press **Audit Tab**.
+2. The extension attaches Chrome's built-in DevTools protocol (`chrome.debugger`) to the active tab and reloads the page with the browser cache disabled. Reloading without cache forces fresh network connections so Chrome reports real encryption details.
+3. As the page loads, Lattice Lens records the protocol (`TLS 1.3`, `QUIC`, `TLS 1.2`, or plaintext) and key exchange group for every server (`hostname:port`) contacted by:
+   - the main page,
+   - embedded frames (iframes),
+   - background scripts (Web Workers), and
+   - real-time connections (WebSockets).
+4. Once the page finishes loading and network traffic is quiet for 3 seconds (or after 15 seconds at most), Lattice Lens detaches the debugger automatically.
+5. The toolbar badge shows the final `0–100` score in green, yellow, or red. Open the popup to see every server sorted with the weakest ones at the top.
+
+### A Note on WebSockets
+
+Chrome's debugger reports unencrypted `ws://` WebSockets directly, but it does not expose TLS handshake details for encrypted `wss://` WebSockets. For public `wss://` servers that have no other HTTPS traffic on the page, Lattice Lens sends a single lightweight `GET` request (with no cookies and no redirects) right before finishing the audit so Chrome reports that server's TLS settings. Localhost and private network addresses are never probed.
+
+## How Scores Are Calculated
+
+### 1. Per-Server Tiers
+
+Each unique server (`hostname:port`) is assigned a tier based on its **worst** observed connection during the audit:
+
+| Tier | Base Score | What It Means |
 | --- | --- | --- |
-| **PQC Ready** | `100` | `TLS 1.3` or `QUIC` with an `MLKEM` key exchange group (e.g., `X25519MLKEM768`) |
-| **Classical Modern** | `65` | `TLS 1.3` or `QUIC` without `MLKEM` |
-| **Legacy** | `30` | `TLS 1.2` |
-| **Insecure** | `0` | `http://`, `ws://`, `TLS 1.0`, `TLS 1.1`, or insecure TLS state |
+| **PQC Ready** | `100` | `TLS 1.3` or `QUIC` using an `ML-KEM` hybrid key exchange (for example, `X25519MLKEM768`). |
+| **Classical Modern** | `65` | `TLS 1.3` or `QUIC` using classical key exchange only (for example, `X25519` or `P-256`). |
+| **Legacy** | `30` | `TLS 1.2`. Older protocol without modern TLS 1.3 or ML-KEM support. |
+| **Insecure** | `0` | Unencrypted `http://` or `ws://`, deprecated `TLS 1.0`/`TLS 1.1`, or a broken TLS state. |
 
-Weakest-link caps (enforced in both Static and Dynamic modes):
-- Any insecure `Document`, `XHR`, or `Fetch` origin caps the tab score at **`0`**.
-- A `legacy` (`TLS 1.2`) main `Document` origin caps the tab score at **`49`** (`red`).
-- A `classical_modern` (non-PQC) main `Document` origin caps the tab score at **`79`** (`yellow`).
+### 2. Resource Weights
 
-See [SPEC.md](./SPEC.md) for the full specification.
+Not every network request carries the same risk. A login API call is more sensitive than a background logo image. Each server is weighted by the highest-priority resource type it served:
 
-## Project Structure
+- **3x weight:** Main page (`Document`), API calls (`XHR`, `Fetch`), and `WebSocket` connections.
+- **2x weight:** JavaScript (`Script`) and embedded frames (`Subdocument`).
+- **1x weight:** Images, stylesheets, fonts, media, beacons, and other assets.
 
-- `src/core/` — Pure TypeScript contract (`types.ts`), scoring (`scoring.ts`), CDP parsers (`cdp.ts`), formatting (`format.ts`), OpenRouter dynamic scoring (`risk.ts`), and Q&A context/rules (`chat.ts`), 100% unit-testable in Node with zero browser/DOM imports.
-- `src/shared/` — Shared OpenRouter transport and config helper (`openrouter.ts`) used by both the service worker and popup.
-- `src/background/` — MV3 service worker (`index.ts`) and bounded `chrome.storage.session` audit state (`storage.ts`).
-- `src/popup/` — Modular vanilla TypeScript + CSS popup UI (`main.ts`, `dom.ts`, `rulesView.ts`, `settingsView.ts`, `chatView.ts`, `styles.css`).
-- `public/manifest.json` — Chrome Manifest V3 definition (`minimum_chrome_version: 125`, `debugger`, `storage`, `activeTab`, plus `optional_host_permissions: ["https://openrouter.ai/*"]`).
+The baseline score is the weighted average across all observed servers:
 
-## Development
+- **Green (`80–100`):** Strong post-quantum readiness.
+- **Yellow (`50–79`):** Modern encryption, but missing post-quantum key exchange on important servers.
+- **Red (`0–49`):** Legacy TLS 1.2 on critical endpoints or unencrypted traffic.
+
+### 3. Weakest-Link Caps
+
+A high average from dozens of static image servers should not hide a weak main site or an unencrypted API. Four hard caps prevent misleading scores:
+
+- **Cap at `0`:** Any unencrypted or insecure `Document`, `XHR`, or `Fetch` server forces the whole tab score to `0`.
+- **Cap at `49` (red):** If the main page itself uses `TLS 1.2`, the tab cannot score above `49`.
+- **Cap at `79` (yellow):** If the main page lacks `ML-KEM` (classical TLS 1.3/QUIC), the tab cannot score above `79`.
+- **Cap at `79` (yellow):** If the main page's TLS handshake could not be verified during the audit, the tab cannot score green.
+
+Click the `?` button in the popup header at any time to review these rules. For full technical details, see [SPEC.md](./SPEC.md).
+
+## Optional AI Mode (OpenRouter)
+
+By default, Lattice Lens works **100% locally** and makes zero external API calls.
+
+If you want deeper context, open the **AI** drawer in the popup and connect an [OpenRouter](https://openrouter.ai/) API key. You can search and pick from OpenRouter's full model list directly in the drawer.
+
+When enabled, AI mode adds three things:
+
+1. **Owner and purpose labels:** Infers who runs unfamiliar subdomains (for example, `Walmart · Telemetry` or `Google · Tracker / Ads`) using hostnames and TLS certificate domains.
+2. **Dynamic score:** Adjusts the baseline score based on site sensitivity and server purpose (for example, penalizing a lagging payment API more than a public image CDN). All deterministic weakest-link caps remain strictly enforced.
+3. **Ask AI tab:** Lets you click any server row or ask plain-English questions about why the score landed where it did. You can also opt in to OpenRouter web search if you want the model to look up unfamiliar hostnames.
+
+### Privacy in AI Mode
+
+- Chrome only grants network permission to `https://openrouter.ai/*` when you save your key. Clearing your settings removes both the key and the permission.
+- Dynamic scoring sends only **hostnames, ports, TLS/cipher metadata, resource types, and certificate root domains**. It never sends URL paths, query strings, cookies, or page content.
+- In Ask AI, your typed questions are also sent to OpenRouter (and to search providers only if you check the opt-in web search box).
+
+## Project Layout
+
+- `src/core/`: Pure TypeScript scoring logic, CDP event parsers, formatting, and prompt builders. Contains no Chrome or DOM APIs so every rule is unit-tested in Node.
+- `src/shared/`: Shared OpenRouter HTTP client and configuration helpers used by both the background worker and the popup.
+- `src/background/`: Chrome Manifest V3 service worker that manages debugger sessions, timeouts, and per-tab session storage.
+- `src/popup/`: Plain TypeScript and CSS popup interface (no frontend frameworks).
+- `public/manifest.json`: Extension manifest (`minimum_chrome_version: 125`, `debugger`, `storage`, `activeTab`, and optional `https://openrouter.ai/*`).
+
+## Build and Install in Chrome
+
+### Requirements
+
+- Node.js 20+ and `npm`
+- Google Chrome 125 or newer
+
+### Build Commands
 
 ```bash
 npm install
-npm run typecheck    # Strict TypeScript check (tsc --noEmit)
-npx vitest run       # Run pure core unit tests in Node
-npm run build        # Build loadable MV3 extension into dist/
+npm run typecheck    # Run strict TypeScript checks
+npx vitest run       # Run unit tests in Node
+npm run build        # Build the extension into dist/
 ```
 
-### Load in Chrome
+### Load Unpacked in Chrome
+
 1. Run `npm run build`.
-2. Open `chrome://extensions` and enable **Developer mode**.
-3. Click **Load unpacked** and select the `dist/` directory.
+2. Open `chrome://extensions` in Chrome.
+3. Turn on **Developer mode** in the top-right corner.
+4. Click **Load unpacked** and select the `dist/` folder.
 
 ## License
 
