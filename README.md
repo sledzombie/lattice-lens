@@ -13,16 +13,14 @@
 
 ## Why
 
-In **September 2022**, the NSA announced **CNSA 2.0** (Commercial National Security Algorithm Suite 2.0), setting a multi-year transition timeline toward quantum-resistant algorithms for National Security Systems. Following that announcement and NIST's finalization of **FIPS 203 (ML-KEM)** in **August 2024**, browsers, CDNs, and large web services have put much more focus on deploying post-quantum cryptography (PQC).
+The NSA's **December 2, 2026** advisory (*Immediate Actions to Push Toward Post-Quantum*) renewed urgency around migrating to post-quantum cryptography (PQC). Current encryption is not broken today, so the practical focus is **harvest now, decrypt later** (HNDL): encrypted traffic recorded now could be decrypted years later if quantum computers mature.
 
-The main concern behind early migration is **harvest now, decrypt later** (HNDL). Classical key exchange algorithms such as X25519 and P-256 remain secure against conventional computers, and large-scale fault-tolerant quantum computers do not exist today. Still, encrypted traffic captured now could be decrypted years later if capable quantum hardware is eventually built. That risk matters most for long-lived sensitive data such as banking, healthcare, email, or private messages.
+To address this, Chrome and modern servers use **post-quantum hybrid key exchange**, pairing a classical algorithm like `X25519` with **ML-KEM** (a lattice-based post-quantum algorithm, shown in Chrome as `X25519MLKEM768`).
 
-To prepare for this, Chrome and many servers now negotiate **post-quantum hybrid key exchange**. It combines a classical algorithm with **ML-KEM** (Module-Lattice-Based Key-Encapsulation Mechanism), a lattice-based post-quantum algorithm. A common hybrid group in Chrome is `X25519MLKEM768`. Even if one side is weakened in the future, the other still protects the session.
+Checking whether a site actually uses it is still tedious:
 
-Even as adoption grows, two practical gaps make it hard to see what a webpage is actually doing:
-
-1. **Chrome does not show post-quantum status at a glance.** You have to open Chrome DevTools and inspect individual requests by hand.
-2. **One webpage is rarely one connection.** A modern site often connects to 10 to 50 servers for APIs, login widgets, embedded iframes, scripts, WebSockets, and analytics. The main homepage may negotiate ML-KEM while a background API or subdomain still uses classical TLS 1.3 or TLS 1.2.
+1. **Chrome does not show PQC status at a glance.** You have to inspect requests one by one in DevTools.
+2. **One webpage makes many connections.** A single tab often talks to 10 to 50 servers (APIs, login widgets, iframes, scripts, WebSockets). The main page may use ML-KEM while a background API or subdomain still uses classical TLS 1.3 or TLS 1.2.
 
 Lattice Lens audits the active tab in one click and lists every server with its observed protocol and key exchange.
 
