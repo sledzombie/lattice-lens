@@ -1,3 +1,5 @@
+<img src="./public/lattice-lens-avatar.png" alt="Lattice Lens" width="96" height="96" />
+
 # Lattice Lens
 
 Lattice Lens is a Chrome extension that checks whether the website you are visiting uses post-quantum encryption. It inspects every server the tab talks to and gives the page a score from `0` to `100`.
