@@ -13,18 +13,23 @@
 
 ## Why
 
-Most encrypted web traffic today relies on classical key exchange algorithms such as X25519 or P-256. These algorithms are safe against conventional computers, but a sufficiently large quantum computer could break them in the future.
+In **September 2022**, the NSA announced **CNSA 2.0** (Commercial National Security Algorithm Suite 2.0), setting a multi-year transition timeline toward quantum-resistant algorithms for National Security Systems. Following that announcement and NIST's finalization of **FIPS 203 (ML-KEM)** in **August 2024**, browsers, CDNs, and large web services have put much more focus on deploying post-quantum cryptography (PQC).
 
-This creates a risk known as **harvest now, decrypt later** (HNDL). An attacker can record encrypted traffic today, store it, and wait until quantum computers can decrypt it years later. For long-lived sensitive data such as banking, healthcare, email, or private messages, waiting to upgrade is too late.
+The main concern behind early migration is **harvest now, decrypt later** (HNDL). Classical key exchange algorithms such as X25519 and P-256 remain secure against conventional computers, and large-scale fault-tolerant quantum computers do not exist today. Still, encrypted traffic captured now could be decrypted years later if capable quantum hardware is eventually built. That risk matters most for long-lived sensitive data such as banking, healthcare, email, or private messages.
 
-To defend against this, Chrome and modern web servers are rolling out **post-quantum hybrid key exchange**. It combines a classical algorithm with **ML-KEM** (Module-Lattice-Based Key-Encapsulation Mechanism), a NIST-standardized post-quantum algorithm based on lattice math. A common hybrid group in Chrome is `X25519MLKEM768`. Even if one side is broken later, the other still protects the session.
+To prepare for this, Chrome and many servers now negotiate **post-quantum hybrid key exchange**. It combines a classical algorithm with **ML-KEM** (Module-Lattice-Based Key-Encapsulation Mechanism), a lattice-based post-quantum algorithm. A common hybrid group in Chrome is `X25519MLKEM768`. Even if one side is weakened in the future, the other still protects the session.
 
-Two problems make it hard to see whether a site is actually protected:
+Even as adoption grows, two practical gaps make it hard to see what a webpage is actually doing:
 
-1. **Chrome does not show post-quantum status at a glance.** You have to open Chrome DevTools, open the Security or Network panel, and inspect individual requests by hand.
-2. **One webpage is rarely one connection.** A modern site often connects to 10 to 50 different servers for APIs, login widgets, embedded iframes, scripts, WebSockets, and analytics. The main homepage may use ML-KEM while a checkout API or background subdomain still uses classical TLS 1.3 or older TLS 1.2.
+1. **Chrome does not show post-quantum status at a glance.** You have to open Chrome DevTools and inspect individual requests by hand.
+2. **One webpage is rarely one connection.** A modern site often connects to 10 to 50 servers for APIs, login widgets, embedded iframes, scripts, WebSockets, and analytics. The main homepage may negotiate ML-KEM while a background API or subdomain still uses classical TLS 1.3 or TLS 1.2.
 
-Lattice Lens audits the entire tab in one click and surfaces every server that is falling behind.
+Lattice Lens audits the active tab in one click and lists every server with its observed protocol and key exchange.
+
+## Important Caveats
+
+- **Use this only if you know what you are doing.** Lattice Lens is a personal, unpacked developer extension. It uses `chrome.debugger`, which is a privileged browser permission. Inspect the code yourself and consider running an independent red-team review with AI coding agents before loading it in your browser.
+- **Not all web traffic is sensitive.** A lower score does not automatically mean a site is unsafe. Public assets such as static icons, fonts, or images served over a CDN without ML-KEM carry little to no harvest-now-decrypt-later risk compared to login, payment, healthcare, or private API endpoints. Check the per-server list to see whether a lagging server actually handles sensitive data.
 
 ## How It Works
 
